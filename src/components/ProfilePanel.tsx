@@ -18,6 +18,14 @@ import type { Database as DB } from "@/types/database";
 type Clinic = DB["public"]["Tables"]["clinics"]["Row"];
 type Profile = DB["public"]["Tables"]["profiles"]["Row"];
 
+interface IntegrationItem {
+  name: string;
+  desc: string;
+  status: "connected" | "not_connected";
+  icon: React.ElementType;
+  comingSoon?: boolean;
+}
+
 const containerV: Variants = {
   hidden: { opacity: 0 },
   show: { opacity: 1, transition: { staggerChildren: 0.05, ease: "easeOut" } },
@@ -212,8 +220,6 @@ export default function ProfilePanel({
     setBillingError(null);
     startTransition(async () => {
       try {
-        // Active subscribers with a Dodo customer ID open the Billing Portal;
-        // unpaid accounts initiate initial subscription checkout.
         if (clinic?.dodo_customer_id && clinic.subscription_status === "active") {
           const portalRes = await fetch("/api/billing/portal", {
             method: "POST",
@@ -497,7 +503,7 @@ export default function ProfilePanel({
     ? CRM_PROVIDER_LABELS[clinic.crm_provider] || clinic.crm_provider.toUpperCase()
     : "None";
 
-  const integrations = [
+  const integrations: IntegrationItem[] = [
     {
       name: "AI Receptionist Agent",
       desc: "Powers your AI receptionist calls",
@@ -731,7 +737,7 @@ export default function ProfilePanel({
                       <span className="badge text-[10px] flex-shrink-0" style={{ background: "var(--success-surface)", color: "var(--success-text)" }}>
                         <CheckCircle2 size={9} aria-hidden="true" /> Connected
                       </span>
-                    ) : (i as any).comingSoon ? (
+                    ) : i.comingSoon ? (
                       <span
                         className="badge text-[10px] flex-shrink-0"
                         style={{ background: "var(--bg-sunken)", color: "var(--text-muted)" }}

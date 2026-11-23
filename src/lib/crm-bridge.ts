@@ -4,11 +4,29 @@ import type { Database } from "@/types/database";
 
 type Clinic = Database["public"]["Tables"]["clinics"]["Row"];
 
+interface CrmQueryResult<T = Record<string, unknown>> {
+  data: T | null;
+  error: { message: string } | null;
+}
+
+interface CrmFilterBuilder {
+  select(columns: string): CrmFilterBuilder;
+  insert(values: Record<string, unknown>): CrmFilterBuilder;
+  update(values: Record<string, unknown>): CrmFilterBuilder;
+  eq(column: string, value: string): CrmFilterBuilder;
+  ilike(column: string, pattern: string): CrmFilterBuilder;
+  order(column: string, opts: { ascending: boolean }): CrmFilterBuilder;
+  limit(count: number): CrmFilterBuilder;
+  maybeSingle(): Promise<CrmQueryResult<{ id: string }>>;
+}
+
+interface UntypedCrmClient {
+  from(table: string): CrmFilterBuilder;
+}
+
 /**
  * Mirrors a client clinic from `app.pyrexxai.com` (`clinics`) into the
  * agency sales/ops workspace in `crm.pyrexxai.com` (`companies`, `contacts`, `deals`).
- * Uses untyped `.from(...)` calls since CRM tables live in the same Supabase
- * database outside `app.pyrexxai.com`'s clinic-scoped generated types.
  */
 export async function syncClinicToAgencyCrm(params: {
   clinic: Clinic;
@@ -16,7 +34,7 @@ export async function syncClinicToAgencyCrm(params: {
   nextAction: string;
 }): Promise<void> {
   try {
-    const admin = createAdminClient() as any;
+    const admin = createAdminClient() as unknown as UntypedCrmClient;
     const { clinic, stage, nextAction } = params;
 
     const { data: agencyOrg } = await admin
@@ -28,7 +46,7 @@ export async function syncClinicToAgencyCrm(params: {
       .maybeSingle();
 
     if (!agencyOrg?.id) return;
-    const orgId = agencyOrg.id as string;
+    const orgId = agencyOrg.id;
 
     // 1. Upsert Company in CRM
     let companyId: string | null = null;
@@ -45,14 +63,16 @@ export async function syncClinicToAgencyCrm(params: {
         .from("companies")
         .update({
           phone: clinic.phone_number,
-          website: clinic.website || undefined,
+          ...(clinic.website ? { website: clinic.website } : {}),
           custom_fields: {
             app_clinic_id: clinic.id,
             crm_provider: clinic.crm_provider,
             plan_tier: clinic.plan_tier,
           },
         })
-        .eq("id", companyId);
+        .eq("id", companyId)
+        .select("id")
+        .maybeSingle();
     } else {
       const { data: newCompany } = await admin
         .from("companies")
@@ -87,12 +107,14 @@ export async function syncClinicToAgencyCrm(params: {
       await admin
         .from("contacts")
         .update({
-          company_id: companyId || undefined,
+          ...(companyId ? { company_id: companyId } : {}),
           phone: clinic.phone_number,
           stage,
           type: stage === "Active Client" ? "client" : "lead",
         })
-        .eq("id", contactId);
+        .eq("id", contactId)
+        .select("id")
+        .maybeSingle();
     } else {
       const { data: newContact } = await admin
         .from("contacts")
@@ -132,7 +154,9 @@ export async function syncClinicToAgencyCrm(params: {
           next_action: nextAction,
           updated_at: new Date().toISOString(),
         })
-        .eq("id", dealId);
+        .eq("id", dealId)
+        .select("id")
+        .maybeSingle();
     } else if (contactId) {
       const { data: existingDeal } = await admin
         .from("deals")
@@ -153,7 +177,9 @@ export async function syncClinicToAgencyCrm(params: {
             next_action: nextAction,
             updated_at: new Date().toISOString(),
           })
-          .eq("id", dealId);
+          .eq("id", dealId)
+          .select("id")
+          .maybeSingle();
       } else {
         const { data: createdDeal } = await admin
           .from("deals")
@@ -177,7 +203,9 @@ export async function syncClinicToAgencyCrm(params: {
         crm_org_id: orgId,
         crm_deal_id: dealId,
       })
-      .eq("id", clinic.id);
+      .eq("id", clinic.id)
+      .select("id")
+      .maybeSingle();
   } catch (err) {
     console.warn("[CRM Bridge] Non-fatal sync error:", err);
   }

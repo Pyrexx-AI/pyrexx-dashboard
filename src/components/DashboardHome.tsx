@@ -97,7 +97,19 @@ function EmptyRow({ label }: { label: string }) {
   );
 }
 
-function ListCard({ title, icon: Icon, iconBg, iconColor, meetings, loading, emptyLabel, onSelectMeeting, onViewAll }: any) {
+interface ListCardProps {
+  title: string;
+  icon: React.ElementType;
+  iconBg: string;
+  iconColor: string;
+  meetings: Meeting[];
+  loading: boolean;
+  emptyLabel: string;
+  onSelectMeeting: (m: Meeting) => void;
+  onViewAll: () => void;
+}
+
+function ListCard({ title, icon: Icon, iconBg, iconColor, meetings, loading, emptyLabel, onSelectMeeting, onViewAll }: ListCardProps) {
   const preview = meetings.slice(0, 3);
   return (
     <motion.section variants={itemV} className="card p-4 md:p-5 flex flex-col gap-3">
@@ -123,7 +135,7 @@ function ListCard({ title, icon: Icon, iconBg, iconColor, meetings, loading, emp
         ) : preview.length === 0 ? (
           <EmptyRow label={emptyLabel} />
         ) : (
-          preview.map((m: any) => <MeetingRow key={m.id} meeting={m} onSelect={onSelectMeeting} />)
+          preview.map((m) => <MeetingRow key={m.id} meeting={m} onSelect={onSelectMeeting} />)
         )}
       </div>
     </motion.section>
@@ -403,8 +415,6 @@ export default function DashboardHome({
     fetchSummary(initialClinicId);
     fetchMetrics(initialClinicId);
 
-    // Zero-PHI Realtime Sync: listens to non-PHI `clinics` heartbeat updates
-    // triggered by `/api/webhooks/retell` and pulls fresh calls directly from Retell.
     const supabase = createClient();
     const channel = supabase
       .channel(`clinic_heartbeat:${initialClinicId}`)
@@ -447,8 +457,8 @@ export default function DashboardHome({
       const json = await res.json();
       if (!res.ok) throw new Error(json.error || "Could not generate payment link");
       window.location.href = json.checkoutUrl;
-    } catch (err: any) {
-      alert(err.message || "Failed to initialize payment.");
+    } catch (err) {
+      alert(err instanceof Error ? err.message : "Failed to initialize payment.");
       setOpeningBilling(false);
     }
   }
