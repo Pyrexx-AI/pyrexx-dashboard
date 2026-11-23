@@ -119,8 +119,11 @@ export type Database = {
           agent_phone_number: string | null
           agent_provisioning_error: string | null
           agent_provisioning_status: Database["public"]["Enums"]["provisioning_status"]
+          business_hours: Json | null
           contact_email: string
           created_at: string
+          crm_deal_id: string | null
+          crm_org_id: string | null
           crm_other_name: string | null
           crm_provider: Database["public"]["Enums"]["crm_provider"]
           dodo_customer_id: string | null
@@ -129,10 +132,12 @@ export type Database = {
           escalation_phone_number: string | null
           id: string
           name: string
+          notification_preferences: Json
           phone_number: string
           plan_price_cents: number
           plan_tier: Database["public"]["Enums"]["plan_tier"]
           receptionist_name: string
+          setup_fee_paid: boolean
           status: Database["public"]["Enums"]["clinic_status"]
           subscription_status:
             | Database["public"]["Enums"]["subscription_status"]
@@ -145,8 +150,11 @@ export type Database = {
           agent_phone_number?: string | null
           agent_provisioning_error?: string | null
           agent_provisioning_status?: Database["public"]["Enums"]["provisioning_status"]
+          business_hours?: Json | null
           contact_email: string
           created_at?: string
+          crm_deal_id?: string | null
+          crm_org_id?: string | null
           crm_other_name?: string | null
           crm_provider?: Database["public"]["Enums"]["crm_provider"]
           dodo_customer_id?: string | null
@@ -155,10 +163,12 @@ export type Database = {
           escalation_phone_number?: string | null
           id?: string
           name: string
+          notification_preferences?: Json
           phone_number: string
           plan_price_cents?: number
           plan_tier?: Database["public"]["Enums"]["plan_tier"]
           receptionist_name: string
+          setup_fee_paid?: boolean
           status?: Database["public"]["Enums"]["clinic_status"]
           subscription_status?:
             | Database["public"]["Enums"]["subscription_status"]
@@ -171,8 +181,11 @@ export type Database = {
           agent_phone_number?: string | null
           agent_provisioning_error?: string | null
           agent_provisioning_status?: Database["public"]["Enums"]["provisioning_status"]
+          business_hours?: Json | null
           contact_email?: string
           created_at?: string
+          crm_deal_id?: string | null
+          crm_org_id?: string | null
           crm_other_name?: string | null
           crm_provider?: Database["public"]["Enums"]["crm_provider"]
           dodo_customer_id?: string | null
@@ -181,16 +194,57 @@ export type Database = {
           escalation_phone_number?: string | null
           id?: string
           name?: string
+          notification_preferences?: Json
           phone_number?: string
           plan_price_cents?: number
           plan_tier?: Database["public"]["Enums"]["plan_tier"]
           receptionist_name?: string
+          setup_fee_paid?: boolean
           status?: Database["public"]["Enums"]["clinic_status"]
           subscription_status?:
             | Database["public"]["Enums"]["subscription_status"]
             | null
           updated_at?: string
           website?: string | null
+        }
+        Relationships: []
+      }
+      demo_prospects: {
+        Row: {
+          clinic_name: string
+          created_at: string
+          demo_calls_used: number
+          hours: string | null
+          insurances: Json
+          last_called_at: string | null
+          providers: Json
+          slug: string
+          source_campaign_id: string | null
+          specialty: string
+        }
+        Insert: {
+          clinic_name: string
+          created_at?: string
+          demo_calls_used?: number
+          hours?: string | null
+          insurances?: Json
+          last_called_at?: string | null
+          providers?: Json
+          slug: string
+          source_campaign_id?: string | null
+          specialty?: string
+        }
+        Update: {
+          clinic_name?: string
+          created_at?: string
+          demo_calls_used?: number
+          hours?: string | null
+          insurances?: Json
+          last_called_at?: string | null
+          providers?: Json
+          slug?: string
+          source_campaign_id?: string | null
+          specialty?: string
         }
         Relationships: []
       }
@@ -302,6 +356,50 @@ export type Database = {
           },
         ]
       }
+      support_tickets: {
+        Row: {
+          clinic_id: string | null
+          created_at: string
+          diagnostics: Json
+          email: string
+          id: string
+          message: string
+          source_app: string
+          status: string
+          subject: string
+        }
+        Insert: {
+          clinic_id?: string | null
+          created_at?: string
+          diagnostics?: Json
+          email: string
+          id?: string
+          message: string
+          source_app: string
+          status?: string
+          subject: string
+        }
+        Update: {
+          clinic_id?: string | null
+          created_at?: string
+          diagnostics?: Json
+          email?: string
+          id?: string
+          message?: string
+          source_app?: string
+          status?: string
+          subject?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "support_tickets_clinic_id_fkey"
+            columns: ["clinic_id"]
+            isOneToOne: false
+            referencedRelation: "clinics"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
     }
     Views: {
       [_ in never]: never
@@ -314,11 +412,22 @@ export type Database = {
       clinic_status: "onboarding" | "pending_setup" | "active" | "suspended"
       crm_provider:
         | "jane"
-        | "cliniko"
+        | "boulevard"
         | "mindbody"
+        | "open_dental"
+        | "dentrix"
+        | "eaglesoft"
+        | "simplepractice"
+        | "therapynotes"
+        | "chirotouch"
+        | "modmed"
+        | "drchrono"
+        | "cliniko"
         | "vagaro"
         | "acuity"
         | "square_appointments"
+        | "athenahealth"
+        | "eclinicalworks"
         | "hubspot"
         | "other"
         | "none"

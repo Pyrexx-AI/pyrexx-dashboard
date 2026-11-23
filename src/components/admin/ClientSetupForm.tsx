@@ -20,9 +20,26 @@ type Clinic = DB["public"]["Tables"]["clinics"]["Row"];
 type IntegrationCredential = DB["public"]["Tables"]["integration_credentials"]["Row"];
 
 const CRM_LABELS: Record<string, string> = {
-  jane: "Jane App", cliniko: "Cliniko", mindbody: "Mindbody", vagaro: "Vagaro",
-  acuity: "Acuity Scheduling", square_appointments: "Square Appointments",
-  hubspot: "HubSpot", other: "Other", none: "None",
+  jane: "Jane App",
+  boulevard: "Boulevard",
+  mindbody: "Mindbody",
+  open_dental: "Open Dental",
+  dentrix: "Dentrix",
+  eaglesoft: "Eaglesoft",
+  simplepractice: "SimplePractice",
+  therapynotes: "TherapyNotes",
+  chirotouch: "ChiroTouch",
+  modmed: "ModMed",
+  drchrono: "DrChrono",
+  cliniko: "Cliniko",
+  vagaro: "Vagaro",
+  acuity: "Acuity Scheduling",
+  square_appointments: "Square Appointments",
+  athenahealth: "AthenaHealth",
+  eclinicalworks: "eClinicalWorks",
+  hubspot: "HubSpot",
+  other: "Other",
+  none: "None",
 };
 
 const STATUS_FLOW: { value: ClinicStatus; label: string; icon: React.ElementType; bg: string; color: string }[] = [
@@ -40,8 +57,8 @@ const PROVISIONING_LABELS: Record<string, { label: string; bg: string; color: st
 };
 
 const PLAN_LABELS: Record<string, string> = {
-  overflow: "Overflow ($1,000/mo)",
-  full_time: "Full Time ($1,500/mo)",
+  overflow: "Overflow ($1,000 setup + $1,000/mo)",
+  full_time: "Full-Time ($1,000 setup + $1,500/mo)",
   usage_based: "Usage Based (coming soon)",
 };
 

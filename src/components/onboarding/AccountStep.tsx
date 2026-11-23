@@ -8,7 +8,6 @@ interface AccountStepProps {
   clinicId: string;
   contactEmail?: string;
   paymentPending?: boolean;
-  /** Called after a successful account creation, before the auto-redirect timer. */
   onSuccess?: () => void;
 }
 
@@ -71,12 +70,15 @@ language plpgsql
 security definer set search_path = public
 as $$
 begin
+  if coalesce(new.raw_user_meta_data->>'app_context', '') = 'crm' then
+    return new;
+  end if;
   begin
     insert into public.profiles (id, clinic_id, role, full_name)
     values (
       new.id,
       nullif(new.raw_user_meta_data->>'clinic_id', '')::uuid,
-      coalesce(new.raw_user_meta_data->>'role', 'owner'),
+      coalesce(new.raw_user_meta_data->>'role', 'owner')::public.user_role,
       new.raw_user_meta_data->>'full_name'
     );
   exception when others then
@@ -84,12 +86,7 @@ begin
   end;
   return new;
 end;
-$$;
-
-drop trigger if exists on_auth_user_created on auth.users;
-create trigger on_auth_user_created
-  after insert on auth.users
-  for each row execute procedure public.handle_new_user();`;
+$$;`;
 
     return (
       <div className="flex flex-col gap-4 py-2">
@@ -100,7 +97,7 @@ create trigger on_auth_user_created
 
         <p className="text-xs leading-relaxed" style={{ color: "var(--text-secondary)" }}>
           Your Supabase instance is blocking user creation due to a failing background database trigger.
-          To fix this permanently, run the following SQL snippet in your Supabase SQL Editor:
+          Run the following SQL snippet in your Supabase SQL Editor:
         </p>
 
         <div className="relative">
@@ -117,7 +114,7 @@ create trigger on_auth_user_created
           className="w-full flex items-center justify-center gap-2 py-3 mt-1 rounded-xl text-sm font-semibold cursor-pointer transition-colors"
           style={{ background: "var(--teal)", color: "#fff" }}
         >
-          I've run the SQL, try signing up again
+          I&apos;ve run the SQL, try signing up again
         </button>
       </div>
     );
@@ -130,11 +127,11 @@ create trigger on_auth_user_created
           <CheckCircle2 size={28} style={{ color: "var(--success-text)" }} aria-hidden="true" />
         </div>
         <div>
-          <h2 className="text-lg font-bold" style={{ color: "var(--text-primary)" }}>You're all set!</h2>
+          <h2 className="text-lg font-bold" style={{ color: "var(--text-primary)" }}>You&apos;re all set!</h2>
           <p className="text-sm mt-1.5 leading-relaxed" style={{ color: "var(--text-secondary)" }}>
             {paymentPending
-              ? "Your dashboard account is ready. You can log in now and activate your AI Receptionist plan whenever you are ready."
-              : "Your account is ready. Our team is now setting up your AI Receptionist — we'll email you as soon as it's connected, usually within 1 business day."}
+              ? "Your dashboard account is ready. You can log in now and complete payment inside your dashboard to activate your 14-business-day AI Receptionist deployment."
+              : "Your account is ready. Our team has started building your custom voice agent and EMR bridge — you will be live within 14 business days."}
           </p>
         </div>
         <p className="text-xs" style={{ color: "var(--text-muted)" }}>Redirecting to sign in…</p>
@@ -164,7 +161,7 @@ create trigger on_auth_user_created
           <div>
             <p className="font-bold">Payment Not Completed</p>
             <p className="mt-0.5">
-              Your card was not charged. Set your password now so you can access your dashboard. You can retry and activate your subscription directly inside your account.
+              Your card was not charged. Set your password now so you can preview your dashboard and complete payment whenever you are ready.
             </p>
           </div>
         </div>

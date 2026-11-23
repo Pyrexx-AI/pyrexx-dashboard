@@ -1,27 +1,22 @@
 /**
- * Pricing Tiers — Single Source of Truth
+ * Pricing Tiers — Single Source of Truth (Pyrexx AI)
  * ───────────────────────────────────────────────────────────────
- * Referenced by OnboardingWizard (plan selection step), ProfilePanel
- * (subscription display), and the Dodo checkout route (resolving
- * which Dodo product ID to charge). Keeping this in one place means
- * a price change is a one-line edit, not a hunt across components.
- *
- * `dodoProductIdEnvVar` points at the env var holding that tier's
- * Dodo product ID — see .env.example. Each tier is a distinct Dodo
- * product (not variable pricing on one product), since Dodo's
- * checkout model is product-based.
+ * Overflow:  $1,000 initial implementation + $1,000/mo
+ * Full-Time: $1,000 initial implementation + $1,500/mo
+ * Database Reactivation is included FREE with every active plan.
  */
 import type { PlanTier } from "@/types/database";
 
 export interface PlanDefinition {
   tier: PlanTier;
   name: string;
+  setupPriceCents: number;
+  setupLabel: string;
   priceCents: number;
   priceLabel: string;
   tagline: string;
   features: string[];
   dodoProductIdEnvVar: string;
-  /** Shown in the admin/UI; false hides it from the onboarding selector entirely. */
   available: boolean;
 }
 
@@ -31,30 +26,35 @@ export const PLANS: Record<Exclude<PlanTier, "usage_based">, PlanDefinition> & {
   overflow: {
     tier: "overflow",
     name: "Overflow AI Receptionist",
+    setupPriceCents: 100000,
+    setupLabel: "+ $1,000 initial setup",
     priceCents: 100000,
     priceLabel: "$1,000/mo",
-    tagline: "Covers after-hours & weekends",
+    tagline: "Covers after-hours, weekends & staff breaks",
     features: [
-      "Answers calls outside business hours",
-      "Handles weekend overflow",
-      "Books appointments into your CRM",
-      "Full call transcripts & analytics",
+      "Answers calls outside business hours & breaks",
+      "Books directly into your clinic EMR/PMS",
+      "Free Database Reactivation add-on included",
+      "14-business-day white-glove deployment",
+      "Full call summaries & real-time analytics",
     ],
     dodoProductIdEnvVar: "DODO_PRODUCT_ID_OVERFLOW",
     available: true,
   },
   full_time: {
     tier: "full_time",
-    name: "Full Time Receptionist",
+    name: "Full-Time AI Receptionist",
+    setupPriceCents: 100000,
+    setupLabel: "+ $1,000 initial setup",
     priceCents: 150000,
     priceLabel: "$1,500/mo",
-    tagline: "Handles every inbound call",
+    tagline: "Handles 100% of inbound calls 24/7",
     features: [
-      "Answers 100% of inbound calls",
-      "Replaces or backs up your front desk",
-      "Books appointments into your CRM",
-      "Full call transcripts & analytics",
-      "Priority support",
+      "Answers 100% of inbound calls with zero hold",
+      "Books & reschedules directly into your EMR/PMS",
+      "Free Database Reactivation add-on included",
+      "14-business-day white-glove deployment",
+      "Weekly voice tuning & priority support",
     ],
     dodoProductIdEnvVar: "DODO_PRODUCT_ID_FULLTIME",
     available: true,
@@ -62,12 +62,14 @@ export const PLANS: Record<Exclude<PlanTier, "usage_based">, PlanDefinition> & {
   usage_based: {
     tier: "usage_based",
     name: "Usage Based Agent",
+    setupPriceCents: 0,
+    setupLabel: "",
     priceCents: 0,
     priceLabel: "Coming soon",
     tagline: "Pay only for the minutes you use",
     features: [],
     dodoProductIdEnvVar: "DODO_PRODUCT_ID_USAGE_BASED",
-    available: false, // not yet sold — excluded from the onboarding selector
+    available: false,
   },
 };
 

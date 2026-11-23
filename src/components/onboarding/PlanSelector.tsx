@@ -49,9 +49,14 @@ export default function PlanSelector({ selected, onSelect }: PlanSelectorProps) 
               <p className="text-sm font-bold" style={{ color: "var(--text-primary)" }}>{plan.name}</p>
               <p className="text-xs mt-0.5" style={{ color: "var(--text-muted)" }}>{plan.tagline}</p>
             </div>
-            <p className="text-lg font-extrabold" style={{ color: isSelected ? "var(--teal-text)" : "var(--text-primary)" }}>
-              {plan.priceLabel}
-            </p>
+            <div>
+              <p className="text-lg font-extrabold" style={{ color: isSelected ? "var(--teal-text)" : "var(--text-primary)" }}>
+                {plan.priceLabel}
+              </p>
+              <p className="text-[11px] font-semibold" style={{ color: "var(--text-muted)" }}>
+                {plan.setupLabel}
+              </p>
+            </div>
             <ul className="space-y-1.5">
               {plan.features.map((f) => (
                 <li key={f} className="flex items-start gap-1.5 text-[11px]" style={{ color: "var(--text-secondary)" }}>

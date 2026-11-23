@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { useRouter } from "next/navigation";
+import { useRouter, useSearchParams } from "next/navigation";
 import { motion, AnimatePresence, type Variants } from "framer-motion";
 import {
   Building2, Globe, Phone, Mail, Database,
@@ -15,20 +15,30 @@ import AccountStep from "./AccountStep";
 import type { CrmProvider, PlanTier } from "@/types/database";
 import type { LegalDocument } from "@/lib/legal-docs";
 
-/* ─── Step config ───────────────────────────────────────────────── */
 const STEPS = ["Clinic", "Contact", "CRM", "Plan", "Receptionist", "Documents", "Payment", "Account"] as const;
 type Step = number;
 
 const CRM_OPTIONS: { value: CrmProvider; label: string }[] = [
   { value: "jane",                label: "Jane App" },
-  { value: "cliniko",             label: "Cliniko" },
+  { value: "boulevard",           label: "Boulevard" },
   { value: "mindbody",            label: "Mindbody" },
-  { value: "vagaro",               label: "Vagaro" },
-  { value: "acuity",               label: "Acuity Scheduling" },
-  { value: "square_appointments",  label: "Square Appointments" },
-  { value: "hubspot",              label: "HubSpot" },
-  { value: "other",                label: "Other" },
-  { value: "none",                 label: "I don't use one yet" },
+  { value: "open_dental",         label: "Open Dental" },
+  { value: "dentrix",             label: "Dentrix" },
+  { value: "eaglesoft",           label: "Eaglesoft" },
+  { value: "simplepractice",      label: "SimplePractice" },
+  { value: "therapynotes",        label: "TherapyNotes" },
+  { value: "chirotouch",          label: "ChiroTouch" },
+  { value: "modmed",              label: "ModMed" },
+  { value: "drchrono",            label: "DrChrono" },
+  { value: "athenahealth",        label: "AthenaHealth" },
+  { value: "eclinicalworks",      label: "eClinicalWorks" },
+  { value: "cliniko",             label: "Cliniko" },
+  { value: "vagaro",              label: "Vagaro" },
+  { value: "acuity",              label: "Acuity Scheduling" },
+  { value: "square_appointments", label: "Square Appointments" },
+  { value: "hubspot",             label: "HubSpot" },
+  { value: "other",               label: "Other (Custom Integration)" },
+  { value: "none",                label: "I don't use one yet" },
 ];
 
 interface FormState {
@@ -79,6 +89,13 @@ const inputStyle = { background: "var(--bg-sunken)", border: "1px solid var(--bo
 
 export default function OnboardingWizard() {
   const router = useRouter();
+  const searchParams = useSearchParams();
+  const preselectedPlanParam = searchParams.get("plan");
+  const initialPlan: PlanTier | "" =
+    preselectedPlanParam === "overflow" || preselectedPlanParam === "full_time"
+      ? preselectedPlanParam
+      : "";
+
   const [step, setStep] = useState<Step>(0);
   const [error, setError] = useState<string | null>(null);
 
@@ -88,13 +105,12 @@ export default function OnboardingWizard() {
 
   const [paymentPending, setPaymentPending] = useState(false);
 
-  // Populated once /api/onboarding/start succeeds (after Documents step).
   const [clinicId, setClinicId] = useState<string | null>(null);
   const [checkoutUrl, setCheckoutUrl] = useState<string | null>(null);
 
   const [form, setForm] = useState<FormState>({
     clinicName: "", website: "", phoneNumber: "", contactEmail: "",
-    crmProvider: "", crmOtherName: "", planTier: "", receptionistName: "", signerName: "",
+    crmProvider: "", crmOtherName: "", planTier: initialPlan, receptionistName: "", signerName: "",
   });
   const [docsSigned, setDocsSigned] = useState(false);
   const [legalDocuments, setLegalDocuments] = useState<LegalDocument[]>([]);
@@ -124,7 +140,6 @@ export default function OnboardingWizard() {
     if (!stepValid()) return;
     setError(null);
 
-    // ─── STEP 1: IMMEDIATE EMAIL CHECK ───────────────────────────
     if (step === 1) {
       const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
       if (!emailRegex.test(form.contactEmail.trim())) {
@@ -143,7 +158,6 @@ export default function OnboardingWizard() {
         setCheckingEmail(false);
 
         if (json.exists) {
-          // Email already exists: route immediately to login with email pre-filled
           router.push(`/login?email=${encodeURIComponent(form.contactEmail.trim().toLowerCase())}&reason=exists`);
           return;
         }
@@ -156,7 +170,6 @@ export default function OnboardingWizard() {
       return;
     }
 
-    // ─── STEP 5: SAVE CLINIC & PREPARE CHECKOUT ──────────────────
     if (step === 5) {
       setCreatingClinic(true);
       try {
@@ -195,7 +208,6 @@ export default function OnboardingWizard() {
         setCreatingClinic(false);
         setStep(6);
 
-        // Pre-fetch checkout session
         setLoadingCheckout(true);
         const checkoutRes = await fetch("/api/onboarding/checkout", {
           method: "POST",
@@ -206,7 +218,6 @@ export default function OnboardingWizard() {
         setLoadingCheckout(false);
 
         if (!checkoutRes.ok) {
-          // If checkout initialization fails, allow bypassing to password creation
           setPaymentPending(true);
           setError("Billing service notice: You can set up your account password now and activate billing in your dashboard.");
           return;
@@ -231,7 +242,6 @@ export default function OnboardingWizard() {
   return (
     <div className="min-h-screen flex items-center justify-center px-4 py-8" style={{ background: "var(--bg-base)" }}>
       <div className="w-full max-w-md flex flex-col gap-5">
-        {/* Logo */}
         <div className="flex flex-col items-center gap-2.5">
           <LogoMark size={44} />
           <div className="text-center">
@@ -239,12 +249,11 @@ export default function OnboardingWizard() {
               <span style={{ color: "var(--teal)" }}>Pyrexx</span> AI
             </h1>
             <p className="text-xs mt-0.5" style={{ color: "var(--text-muted)" }}>
-              Let's get your AI Receptionist set up
+              Let&apos;s get your AI Receptionist set up
             </p>
           </div>
         </div>
 
-        {/* Progress */}
         <div className="flex items-center gap-1" role="group" aria-label="Onboarding progress">
           {STEPS.map((label, i) => (
             <div key={label} className="flex-1 flex flex-col gap-1.5 items-center">
@@ -263,12 +272,10 @@ export default function OnboardingWizard() {
           ))}
         </div>
 
-        {/* Card */}
         <div className="card p-6 md:p-7 overflow-hidden">
           <AnimatePresence mode="wait" initial={false}>
             <motion.div key={step} variants={slideVariants} initial="enter" animate="center" exit="exit" className="flex flex-col gap-4">
 
-              {/* ── Step 0: Clinic ─────────────────────────────── */}
               {step === 0 && (
                 <>
                   <div>
@@ -281,17 +288,16 @@ export default function OnboardingWizard() {
                   </Field>
                   <Field label="Website" icon={Globe} hint="Optional — helps us match your brand voice.">
                     <input className={inputClass} style={inputStyle} value={form.website}
-                      onChange={(e) => update("website", e.target.value)} placeholder="radiancemedspa.com" type="url" />
+                      onChange={(e) => update("website", e.target.value)} placeholder="https://radiancemedspa.com" type="url" />
                   </Field>
                 </>
               )}
 
-              {/* ── Step 1: Contact ────────────────────────────── */}
               {step === 1 && (
                 <>
                   <div>
                     <h2 className="text-base font-bold" style={{ color: "var(--text-primary)" }}>How do we reach you?</h2>
-                    <p className="text-xs mt-0.5" style={{ color: "var(--text-muted)" }}>We'll verify your email immediately to streamline sign-in.</p>
+                    <p className="text-xs mt-0.5" style={{ color: "var(--text-muted)" }}>We&apos;ll verify your email immediately to streamline sign-in.</p>
                   </div>
                   <Field label="Clinic Phone Number" icon={Phone} hint="The number your AI Receptionist will be connected to.">
                     <input className={inputClass} style={inputStyle} value={form.phoneNumber}
@@ -304,14 +310,13 @@ export default function OnboardingWizard() {
                 </>
               )}
 
-              {/* ── Step 2: CRM ────────────────────────────────── */}
               {step === 2 && (
                 <>
                   <div>
                     <h2 className="text-base font-bold" style={{ color: "var(--text-primary)" }}>What do you use for bookings?</h2>
-                    <p className="text-xs mt-0.5" style={{ color: "var(--text-muted)" }}>We'll connect your AI Receptionist to it during setup.</p>
+                    <p className="text-xs mt-0.5" style={{ color: "var(--text-muted)" }}>We build custom EMR/PMS integrations within 14 business days if yours isn&apos;t listed.</p>
                   </div>
-                  <Field label="CRM / Booking Software" icon={Database}>
+                  <Field label="EMR / PMS / Booking Software" icon={Database}>
                     <select className={`${inputClass} appearance-none cursor-pointer`} style={inputStyle}
                       value={form.crmProvider} onChange={(e) => update("crmProvider", e.target.value as CrmProvider)} required>
                       <option value="" disabled>Select one…</option>
@@ -319,32 +324,30 @@ export default function OnboardingWizard() {
                     </select>
                   </Field>
                   {form.crmProvider === "other" && (
-                    <Field label="Which one?" icon={Database}>
+                    <Field label="Which system do you use?" icon={Database}>
                       <input className={inputClass} style={inputStyle} value={form.crmOtherName}
-                        onChange={(e) => update("crmOtherName", e.target.value)} placeholder="e.g. Zenoti" required />
+                        onChange={(e) => update("crmOtherName", e.target.value)} placeholder="e.g. Zenoti, Nextech, Aesthetic Record" required />
                     </Field>
                   )}
                 </>
               )}
 
-              {/* ── Step 3: Plan ───────────────────────────────── */}
               {step === 3 && (
                 <>
                   <div>
                     <h2 className="text-base font-bold" style={{ color: "var(--text-primary)" }}>Choose your plan</h2>
-                    <p className="text-xs mt-0.5" style={{ color: "var(--text-muted)" }}>You can change tiers later from your dashboard.</p>
+                    <p className="text-xs mt-0.5" style={{ color: "var(--text-muted)" }}>Includes custom integration within 14 business days and free Database Reactivation.</p>
                   </div>
                   <PlanSelector selected={form.planTier} onSelect={(tier) => update("planTier", tier)} />
                 </>
               )}
 
-              {/* ── Step 4: Receptionist ────────────────────────── */}
               {step === 4 && (
                 <>
                   <div>
                     <h2 className="text-base font-bold" style={{ color: "var(--text-primary)" }}>Name your AI Receptionist</h2>
                     <p className="text-xs mt-0.5" style={{ color: "var(--text-muted)" }}>
-                      This is how it introduces itself on every call — e.g. "Thank you for calling {form.clinicName || "your clinic"}, this is ___."
+                      This is how it introduces itself on every call — e.g. &quot;Thank you for calling {form.clinicName || "your clinic"}, this is ___.&quot;
                     </p>
                   </div>
                   <Field label="Receptionist Name" icon={Bot}>
@@ -354,11 +357,10 @@ export default function OnboardingWizard() {
                 </>
               )}
 
-              {/* ── Step 5: Documents ───────────────────────────── */}
               {step === 5 && (
                 <>
                   <div>
-                    <h2 className="text-base font-bold" style={{ color: "var(--text-primary)" }}>Review & sign</h2>
+                    <h2 className="text-base font-bold" style={{ color: "var(--text-primary)" }}>Review &amp; sign</h2>
                     <p className="text-xs mt-0.5" style={{ color: "var(--text-muted)" }}>Last step before payment.</p>
                   </div>
                   <DocumentSigner
@@ -371,13 +373,12 @@ export default function OnboardingWizard() {
                 </>
               )}
 
-              {/* ── Step 6: Payment ─────────────────────────────── */}
               {step === 6 && (
                 <>
                   <div>
                     <h2 className="text-base font-bold" style={{ color: "var(--text-primary)" }}>Payment</h2>
                     <p className="text-xs mt-0.5" style={{ color: "var(--text-muted)" }}>
-                      Secure checkout — processed by Dodo Payments.
+                      Secure checkout — processed by Dodo Payments ($1,000 setup + monthly plan).
                     </p>
                   </div>
                   {loadingCheckout || !checkoutUrl ? (
@@ -414,7 +415,6 @@ export default function OnboardingWizard() {
                 </>
               )}
 
-              {/* ── Step 7: Account ─────────────────────────────── */}
               {step === 7 && clinicId && (
                 <AccountStep
                   clinicId={clinicId}
@@ -423,7 +423,6 @@ export default function OnboardingWizard() {
                 />
               )}
 
-              {/* Error Banner */}
               {error && (
                 <div className="flex items-start gap-2 px-3 py-2.5 rounded-xl text-xs" style={{ background: "var(--error-surface)", color: "var(--error-text)" }} role="alert">
                   <AlertCircle size={14} className="flex-shrink-0 mt-0.5" aria-hidden="true" />
@@ -433,7 +432,6 @@ export default function OnboardingWizard() {
             </motion.div>
           </AnimatePresence>
 
-          {/* Navigation Controls */}
           {step < 6 && (
             <div className="flex items-center gap-3 mt-6">
               {step > 0 && (

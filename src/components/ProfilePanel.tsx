@@ -27,6 +27,29 @@ const itemV: Variants = {
   show: { opacity: 1, y: 0, transition: { type: "spring", stiffness: 320, damping: 28 } },
 };
 
+const CRM_PROVIDER_LABELS: Record<string, string> = {
+  jane: "Jane App",
+  boulevard: "Boulevard",
+  mindbody: "Mindbody",
+  open_dental: "Open Dental",
+  dentrix: "Dentrix",
+  eaglesoft: "Eaglesoft",
+  simplepractice: "SimplePractice",
+  therapynotes: "TherapyNotes",
+  chirotouch: "ChiroTouch",
+  modmed: "ModMed",
+  drchrono: "DrChrono",
+  cliniko: "Cliniko",
+  vagaro: "Vagaro",
+  acuity: "Acuity Scheduling",
+  square_appointments: "Square Appointments",
+  athenahealth: "AthenaHealth",
+  eclinicalworks: "eClinicalWorks",
+  hubspot: "HubSpot",
+  other: "Custom EMR",
+  none: "None",
+};
+
 function Section({
   icon: Icon,
   iconBg,
@@ -72,11 +95,6 @@ function EditButton({ label, onClick }: { label: string; onClick: () => void }) 
   );
 }
 
-/**
- * Shared modal shell for the three dialogs below (Edit Clinic
- * Profile, Edit AI Receptionist, Invite Team Member) — these back
- * buttons that previously rendered with no onClick at all.
- */
 function SimpleModal({ open, title, onClose, children }: { open: boolean; title: string; onClose: () => void; children: React.ReactNode }) {
   return (
     <AnimatePresence>
@@ -119,7 +137,6 @@ export interface ProfilePanelProps {
 export default function ProfilePanel({
   clinicId,
   isAdmin = false,
-  isInspectionMode = false,
   userEmail,
 }: ProfilePanelProps) {
   const router = useRouter();
@@ -133,21 +150,16 @@ export default function ProfilePanel({
   const [isPending, startTransition] = useTransition();
   const [billingError, setBillingError] = useState<string | null>(null);
 
-  // Edit Clinic Profile modal
   const [editClinicOpen, setEditClinicOpen] = useState(false);
   const [editClinicForm, setEditClinicForm] = useState({ name: "", phoneNumber: "", website: "" });
   const [editClinicSaving, setEditClinicSaving] = useState(false);
   const [editClinicError, setEditClinicError] = useState<string | null>(null);
 
-  // Edit AI Receptionist (agent name only — the only real column
-  // backing that section; voice/hours/greeting shown there are
-  // derived display text, not stored anywhere in the schema)
   const [editAiOpen, setEditAiOpen] = useState(false);
   const [editAiName, setEditAiName] = useState("");
   const [editAiSaving, setEditAiSaving] = useState(false);
   const [editAiError, setEditAiError] = useState<string | null>(null);
 
-  // Invite Team Member modal
   const [inviteOpen, setInviteOpen] = useState(false);
   const [inviteEmail, setInviteEmail] = useState("");
   const [inviteSaving, setInviteSaving] = useState(false);
@@ -159,9 +171,6 @@ export default function ProfilePanel({
   const [clinic, setClinic] = useState<Clinic | null>(null);
   const [team, setTeam] = useState<Profile[]>([]);
   const [loadingData, setLoadingData] = useState(true);
-  // Only an owner can invite teammates (enforced server-side in
-  // /api/clinic/invite-team-member too — this just keeps the button
-  // itself honest about who can use it).
   const [viewerRole, setViewerRole] = useState<string | null>(null);
 
   useEffect(() => {
@@ -203,13 +212,27 @@ export default function ProfilePanel({
     setBillingError(null);
     startTransition(async () => {
       try {
+        // Active subscribers with a Dodo customer ID open the Billing Portal;
+        // unpaid accounts initiate initial subscription checkout.
+        if (clinic?.dodo_customer_id && clinic.subscription_status === "active") {
+          const portalRes = await fetch("/api/billing/portal", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ clinicId }),
+          });
+          const portalJson = await portalRes.json();
+          if (!portalRes.ok) throw new Error(portalJson.error || "Could not open billing portal");
+          window.location.href = portalJson.portalUrl;
+          return;
+        }
+
         const res = await fetch("/api/billing/checkout", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ clinicId }),
         });
         const json = await res.json();
-        if (!res.ok) throw new Error(json.error || "Could not open billing portal");
+        if (!res.ok) throw new Error(json.error || "Could not open checkout");
         window.location.href = json.checkoutUrl;
       } catch (err) {
         setBillingError(err instanceof Error ? err.message : "Something went wrong");
@@ -351,7 +374,6 @@ export default function ProfilePanel({
     );
   }
 
-  // STATE 1: Verified Admin without an active inspected clinic
   if (isAdmin && !clinicId) {
     return (
       <div className="w-full flex flex-col items-center justify-center gap-4 py-16 text-center card p-8">
@@ -385,7 +407,6 @@ export default function ProfilePanel({
     );
   }
 
-  // STATE 2: Unlinked or Orphaned Account (Neither admin nor attached to a clinic)
   if (!clinicId) {
     return (
       <div className="w-full flex flex-col items-center justify-center gap-4 py-16 text-center card p-8">
@@ -396,12 +417,12 @@ export default function ProfilePanel({
           <h3 className="text-base font-bold" style={{ color: "var(--text-primary)" }}>Account Setup in Progress</h3>
           <p className="text-xs mt-1 max-w-md leading-relaxed" style={{ color: "var(--text-muted)" }}>
             Your account is authenticated ({userEmail || "on file"}), but has not yet been linked to an active clinic workspace.
-            Our setup team is currently provisioning your AI Receptionist agent.
+            Our engineering team will reach out within our 14-business-day deployment window.
           </p>
         </div>
         <div className="flex flex-col sm:flex-row gap-3 mt-2">
           <a
-            href="mailto:hello@pyrexxai.com"
+            href="mailto:support@pyrexxai.com"
             className="flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl text-sm font-semibold transition-all"
             style={{ background: "var(--teal)", color: "#fff" }}
           >
@@ -420,7 +441,6 @@ export default function ProfilePanel({
     );
   }
 
-  // STATE 3: Active Clinic Workspace
   const clinicInfo = {
     name: clinic?.name || "Unknown Clinic",
     address: "Location on File",
@@ -437,7 +457,7 @@ export default function ProfilePanel({
 
   const aiSettings = {
     agentName: clinic?.receptionist_name || "Aria",
-    voice: "Sarah — Warm & Professional (US English)",
+    voice: "Empathetic, Human-Like Clinical Voice",
     greeting: `Thank you for calling ${clinic?.name || "us"}, this is ${clinic?.receptionist_name || "Aria"}. How can I help you today?`,
     hours: [
       { day: "Mon – Fri", time: "8:00 AM – 7:00 PM" },
@@ -466,13 +486,16 @@ export default function ProfilePanel({
     price: clinic?.plan_price_cents
       ? `$${(clinic.plan_price_cents / 100).toLocaleString()}/month`
       : currentPlanDefinition?.priceLabel || "TBD",
-    renewal: "Active Monthly",
+    renewal: clinic?.setup_fee_paid ? "Setup Complete · Free DB Reactivation Included" : "$1,000 Initial Setup Pending",
     minutesUsed: 0,
     minutesIncluded: 2500,
   };
 
   const isSubActive = clinic?.subscription_status === "active";
   const usagePct = Math.round((plan.minutesUsed / plan.minutesIncluded) * 100);
+  const crmLabel = clinic?.crm_provider
+    ? CRM_PROVIDER_LABELS[clinic.crm_provider] || clinic.crm_provider.toUpperCase()
+    : "None";
 
   const integrations = [
     {
@@ -486,16 +509,11 @@ export default function ProfilePanel({
       desc: "Syncs bookings in real time",
       status: "not_connected",
       icon: Calendar,
-      // FIX: this previously rendered an active "Connect" button
-      // that did nothing on click — no Google OAuth flow exists in
-      // this codebase (no client ID/secret, no OAuth callback
-      // route). Flagging it disables the button honestly instead of
-      // pretending the integration works.
       comingSoon: true,
     },
     {
-      name: `CRM (${clinic?.crm_provider && clinic.crm_provider !== "none" ? clinic.crm_provider.toUpperCase() : "None"})`,
-      desc: "Sync patient records & call logs",
+      name: `EMR / PMS (${crmLabel})`,
+      desc: "Sync patient appointments & availability",
       status: clinic?.crm_provider && clinic.crm_provider !== "none" ? "connected" : "not_connected",
       icon: Database,
     },
@@ -511,7 +529,6 @@ export default function ProfilePanel({
       </motion.div>
 
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
-        {/* Main Column */}
         <div className="lg:col-span-2 flex flex-col gap-4">
           <Section
             icon={Building2}
@@ -566,7 +583,7 @@ export default function ProfilePanel({
                   <p className="text-sm font-semibold" style={{ color: "var(--text-primary)" }}>{aiSettings.agentName}</p>
                 </div>
                 <div>
-                  <p className="text-[10px] font-bold uppercase tracking-wider mb-1" style={{ color: "var(--text-muted)" }}>Voice</p>
+                  <p className="text-[10px] font-bold uppercase tracking-wider mb-1" style={{ color: "var(--text-muted)" }}>Voice Persona</p>
                   <p className="text-sm font-semibold" style={{ color: "var(--text-primary)" }}>{aiSettings.voice}</p>
                 </div>
                 <div>
@@ -587,7 +604,7 @@ export default function ProfilePanel({
                   className="rounded-2xl p-3 text-xs italic leading-relaxed"
                   style={{ background: "var(--bg-sunken)", border: "1px solid var(--border-subtle)", color: "var(--text-secondary)" }}
                 >
-                  "{aiSettings.greeting}"
+                  &quot;{aiSettings.greeting}&quot;
                 </div>
               </div>
             </div>
@@ -634,13 +651,13 @@ export default function ProfilePanel({
           </Section>
         </div>
 
-        {/* Sidebar Column */}
         <div className="flex flex-col gap-4">
           <Section icon={CreditCard} iconBg="var(--success-surface)" iconColor="var(--success-text)" title="Subscription">
-            <div className="flex items-center justify-between mb-3">
+            <div className="flex items-center justify-between mb-3 gap-2">
               <div>
                 <p className="text-base font-bold" style={{ color: "var(--text-primary)" }}>{plan.name}</p>
-                <p className="text-xs" style={{ color: "var(--text-muted)" }}>{plan.price} · {plan.renewal}</p>
+                <p className="text-xs" style={{ color: "var(--text-muted)" }}>{plan.price}</p>
+                <p className="text-[11px] mt-0.5" style={{ color: "var(--teal-text)" }}>{plan.renewal}</p>
               </div>
               <span
                 className="badge text-[10px]"
@@ -686,7 +703,7 @@ export default function ProfilePanel({
               style={{ background: "var(--bg-sunken)", color: "var(--text-secondary)", border: "1px solid var(--border-subtle)" }}
             >
               {isPending && <Loader2 size={12} className="animate-spin" aria-hidden="true" />}
-              {isPending ? "Opening billing…" : "Manage Billing"}
+              {isPending ? "Opening billing…" : isSubActive ? "Manage Billing" : "Complete Payment"}
             </button>
             {billingError && (
               <p className="text-[11px] mt-1.5" style={{ color: "var(--error-text)" }} role="alert">{billingError}</p>
@@ -723,19 +740,6 @@ export default function ProfilePanel({
                         Coming soon
                       </span>
                     ) : (
-                      /*
-                       * FIX: this previously rendered an active
-                       * "Connect" button with no onClick handler at
-                       * all. Neither of the two integrations that
-                       * land here has a real self-service connect
-                       * flow: the AI Receptionist agent provisions
-                       * automatically once billing goes active (see
-                       * api/webhooks/dodo/route.ts), and CRM
-                       * credentials are set up by Pyrexx staff from
-                       * /admin/clients/[id], not by the clinic. A
-                       * neutral status badge is honest about that
-                       * instead of a button that did nothing.
-                       */
                       <span
                         className="badge text-[10px] flex-shrink-0"
                         style={{ background: "var(--bg-sunken)", color: "var(--text-muted)" }}
@@ -798,7 +802,6 @@ export default function ProfilePanel({
         </div>
       </div>
 
-      {/* Edit Clinic Profile */}
       <SimpleModal open={editClinicOpen} title="Edit Clinic Profile" onClose={() => setEditClinicOpen(false)}>
         <form onSubmit={handleSaveClinicProfile} className="flex flex-col gap-3">
           <div>
@@ -838,7 +841,6 @@ export default function ProfilePanel({
         </form>
       </SimpleModal>
 
-      {/* Edit AI Receptionist Name */}
       <SimpleModal open={editAiOpen} title="Edit AI Receptionist" onClose={() => setEditAiOpen(false)}>
         <form onSubmit={handleSaveAiName} className="flex flex-col gap-3">
           <div>
@@ -850,7 +852,7 @@ export default function ProfilePanel({
               className={modalInputClass} style={modalInputStyle}
             />
             <p className="text-[11px] mt-1.5" style={{ color: "var(--text-muted)" }}>
-              This is the name your AI receptionist uses when answering calls. Voice, hours, and greeting script are configured by Pyrexx during setup — reach out to change those.
+              This is the name your AI receptionist uses when answering calls. Voice, hours, and greeting script are configured by Pyrexx AI during your 14-business-day launch — reach out to adjust those.
             </p>
           </div>
           {editAiError && <p className="text-[11px]" style={{ color: "var(--error-text)" }} role="alert">{editAiError}</p>}
@@ -863,7 +865,6 @@ export default function ProfilePanel({
         </form>
       </SimpleModal>
 
-      {/* Invite Team Member */}
       <SimpleModal open={inviteOpen} title="Invite Team Member" onClose={() => setInviteOpen(false)}>
         {inviteSuccess ? (
           <div className="flex flex-col items-center text-center gap-2 py-2">
@@ -871,7 +872,7 @@ export default function ProfilePanel({
               <CheckCircle2 size={18} style={{ color: "var(--success-text)" }} aria-hidden="true" />
             </div>
             <p className="text-xs font-semibold" style={{ color: "var(--text-primary)" }}>Invite sent to {inviteEmail}</p>
-            <p className="text-[11px]" style={{ color: "var(--text-muted)" }}>They'll get an email with a link to set up their password.</p>
+            <p className="text-[11px]" style={{ color: "var(--text-muted)" }}>They&apos;ll get an email with a link to set up their password.</p>
             <button type="button" onClick={() => setInviteOpen(false)} className="mt-2 px-4 py-2 rounded-xl text-xs font-semibold transition-colors" style={{ background: "var(--teal)", color: "#fff" }}>Done</button>
           </div>
         ) : (
@@ -890,7 +891,7 @@ export default function ProfilePanel({
                 />
               </div>
               <p className="text-[11px] mt-1.5" style={{ color: "var(--text-muted)" }}>
-                They'll be added as a staff member on your clinic's dashboard.
+                They&apos;ll be added as a staff member on your clinic&apos;s dashboard.
               </p>
             </div>
             {inviteError && <p className="text-[11px]" style={{ color: "var(--error-text)" }} role="alert">{inviteError}</p>}

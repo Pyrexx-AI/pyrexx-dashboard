@@ -1,15 +1,15 @@
-// src/app/api/webhooks/dodo/route.ts
 import { NextRequest, NextResponse, after } from "next/server";
 import { verifyDodoWebhook } from "@/lib/dodo/verify-signature";
 import { createAdminClient } from "@/lib/supabase/server";
 import { provisionAiReceptionistAgent } from "@/lib/retell/provision";
+import { syncClinicToAgencyCrm } from "@/lib/crm-bridge";
 import type { SubscriptionStatus } from "@/types/database";
 
 interface DodoEventData {
   subscription_id?: string;
   customer?: { customer_id?: string };
   product_id?: string;
-  metadata?: { clinic_id?: string };
+  metadata?: { clinic_id?: string; includes_setup_fee?: string };
 }
 
 interface DodoWebhookPayload {
@@ -51,11 +51,11 @@ export async function POST(req: NextRequest) {
 
   const supabase = createAdminClient();
 
-  // 1. Update billing details
   const { data: clinic, error } = await supabase
     .from("clinics")
     .update({
       subscription_status: status,
+      ...(status === "active" ? { setup_fee_paid: true } : {}),
       dodo_customer_id: payload.data.customer?.customer_id,
       dodo_subscription_id: payload.data.subscription_id,
       dodo_product_id: payload.data.product_id,
@@ -70,10 +70,15 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "Database update failed" }, { status: 500 });
   }
 
-  // 2. ATOMIC CAS PROVISIONING LOCK:
-  // Conditionally transition from 'pending' -> 'provisioning' atomically.
-  // If concurrent webhooks arrive, only the transaction that acquires the lock gets 1 row back.
   if (status === "active") {
+    after(async () => {
+      await syncClinicToAgencyCrm({
+        clinic,
+        stage: "Active Client",
+        nextAction: "Complete 14-business-day EMR integration & QA launch",
+      });
+    });
+
     const { data: lockedClinic } = await supabase
       .from("clinics")
       .update({ agent_provisioning_status: "provisioning", agent_provisioning_error: null })

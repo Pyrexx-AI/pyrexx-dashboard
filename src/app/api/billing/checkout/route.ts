@@ -1,16 +1,3 @@
-/**
- * POST /api/billing/checkout
- * ───────────────────────────────────────────────────────────────
- * Creates a Dodo Payments checkout session for an EXISTING clinic's
- * subscription (self-serve "Manage Billing" in ProfilePanel, or an
- * admin re-sending a payment link from /admin/clients/[id]).
- *
- * This route requires an authenticated session. For the NEW-clinic
- * onboarding flow (no account exists yet), see
- * /api/onboarding/checkout instead — same underlying
- * createCheckoutSession() call, different auth model (see that
- * route's doc comment for why).
- */
 import { NextRequest, NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
 import { createCheckoutSession } from "@/lib/dodo/client";
@@ -18,7 +5,9 @@ import { getPlan } from "@/lib/plans";
 
 export async function POST(req: NextRequest) {
   const supabase = await createClient();
-  const { data: { user } } = await supabase.auth.getUser();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
   if (!user) {
     return NextResponse.json({ error: "Not authenticated" }, { status: 401 });
   }
@@ -53,8 +42,10 @@ export async function POST(req: NextRequest) {
 
   const plan = getPlan(clinic.plan_tier);
   const productId = process.env[plan.dodoProductIdEnvVar];
-  if (!productId) {
-    console.error(`Missing env var ${plan.dodoProductIdEnvVar} for plan tier ${clinic.plan_tier}`);
+  const setupProductId = process.env.DODO_PRODUCT_ID_SETUP;
+
+  if (!productId || (!clinic.setup_fee_paid && !setupProductId)) {
+    console.error(`Missing Dodo product env vars (${plan.dodoProductIdEnvVar} / DODO_PRODUCT_ID_SETUP)`);
     return NextResponse.json({ error: "Billing is not fully configured for this plan yet" }, { status: 500 });
   }
 
@@ -66,6 +57,8 @@ export async function POST(req: NextRequest) {
       clinicName: clinic.name,
       contactEmail: clinic.contact_email,
       productId,
+      setupProductId,
+      includeSetupFee: !clinic.setup_fee_paid,
       returnUrl: `${origin}/?billing=success`,
     });
 

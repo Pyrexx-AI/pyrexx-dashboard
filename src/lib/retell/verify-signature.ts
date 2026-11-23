@@ -1,14 +1,11 @@
 /**
  * Retell AI — Webhook Signature Verification
  * ───────────────────────────────────────────────────────────────
- * Uses the official `retell-sdk` verifier (`Retell.verify`), which
- * validates Retell's `v=<timestamp>,d=<hex>` signature format.
- *
- * NOTE: `Retell.verify(...)` returns a Promise<boolean>; callers
- * MUST `await` this function.
+ * Uses the top-level `verify` export from `retell-sdk@5.x`, which
+ * validates Retell's `v=<timestamp>,d=<hex>` signature header.
  */
 
-import Retell from "retell-sdk";
+import { verify } from "retell-sdk";
 
 export async function verifyRetellSignature(
   rawBody: string,
@@ -20,7 +17,7 @@ export async function verifyRetellSignature(
   }
 
   try {
-    return await Retell.verify(rawBody, apiKey, signatureHeader);
+    return await verify(rawBody, apiKey, signatureHeader);
   } catch {
     return false;
   }
