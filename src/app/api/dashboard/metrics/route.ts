@@ -1,17 +1,12 @@
 /**
  * GET /api/dashboard/metrics?clinicId=...&range=7D|30D|90D
  * ───────────────────────────────────────────────────────────────
- * Real KPIs, trend deltas, and chart data for a clinic's dashboard
- * ("Dashboard" tab snapshot) and Analytics tab. Backs the numbers
- * DashboardHome and AnalyticsPanel previously hardcoded as mock data
- * — see lib/dashboard/metrics.ts for the aggregation logic itself.
- *
- * Auth pattern mirrors /api/dashboard/summary/route.ts: caller must
- * be an admin, or the owner/staff of the requested clinic.
+ * Computes KPIs, trend deltas, and chart series live from Retell's
+ * HIPAA-BAA call API scoped strictly to `clinic.agent_id`.
  */
 import { NextRequest, NextResponse } from "next/server";
-import { createClient } from "@/lib/supabase/server";
-import { callRecordStore } from "@/lib/retell/store";
+import { createClient, createAdminClient } from "@/lib/supabase/server";
+import { fetchClinicCallsFromRetell } from "@/lib/retell/retell-api";
 import { computeDashboardMetrics, rangeToDays, type MetricsRange } from "@/lib/dashboard/metrics";
 
 function isValidRange(value: string | null): value is MetricsRange {
@@ -20,7 +15,9 @@ function isValidRange(value: string | null): value is MetricsRange {
 
 export async function GET(req: NextRequest) {
   const supabase = await createClient();
-  const { data: { user } } = await supabase.auth.getUser();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
 
   if (!user) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
@@ -34,7 +31,6 @@ export async function GET(req: NextRequest) {
   const rangeParam = req.nextUrl.searchParams.get("range");
   const range: MetricsRange = isValidRange(rangeParam) ? rangeParam : "7D";
 
-  // Authorization check — identical pattern to /api/dashboard/summary
   const { data: profile } = await supabase
     .from("profiles")
     .select("role, clinic_id")
@@ -48,15 +44,30 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ error: "Forbidden: You cannot access another clinic's analytics." }, { status: 403 });
   }
 
-  const days = rangeToDays(range);
-  const now = new Date();
-  const currentStart = new Date(now.getTime() - days * 86_400_000);
-  const previousStart = new Date(currentStart.getTime() - days * 86_400_000);
+  const adminSupabase = createAdminClient();
+  const { data: clinic } = await adminSupabase
+    .from("clinics")
+    .select("agent_id")
+    .eq("id", clinicId)
+    .maybeSingle();
 
-  const [current, previous] = await Promise.all([
-    callRecordStore.getCallRecordsInRange(clinicId, currentStart.toISOString(), now.toISOString()),
-    callRecordStore.getCallRecordsInRange(clinicId, previousStart.toISOString(), currentStart.toISOString()),
-  ]);
+  const days = rangeToDays(range);
+  const nowMs = Date.now();
+  const currentStartMs = nowMs - days * 86_400_000;
+  const previousStartMs = currentStartMs - days * 86_400_000;
+
+  const allInWindow = await fetchClinicCallsFromRetell(clinic?.agent_id, {
+    sinceISO: new Date(previousStartMs).toISOString(),
+    untilISO: new Date(nowMs).toISOString(),
+    limit: 500,
+    maxPages: 5,
+  });
+
+  const current = allInWindow.filter((r) => new Date(r.startedAt).getTime() >= currentStartMs);
+  const previous = allInWindow.filter((r) => {
+    const t = new Date(r.startedAt).getTime();
+    return t >= previousStartMs && t < currentStartMs;
+  });
 
   return NextResponse.json(computeDashboardMetrics(range, current, previous));
 }

@@ -1,46 +1,33 @@
 /**
- * Retell payload → CallRecord normalization
+ * Retell payload -> CallRecord normalization
  * ───────────────────────────────────────────────────────────────
- * Converts Retell's raw webhook `call` object into the CallRecord
- * shape the dashboard stores and displays.
- *
- * MULTI-TENANT NOTE:
- * `clinicId` is resolved from `call.metadata.clinic_id` or
- * `call.retell_llm_dynamic_variables.clinic_id`. This is set
- * automatically for every clinic at agent-provisioning time (see
- * lib/retell/provision.ts's `default_dynamic_variables`), so it
- * should always be present. If it's ever missing, `resolveClinicId`
- * returns `null` rather than guessing — see its doc comment for why
- * `agent_id` can never be used as a fallback here.
+ * Extracts patient name, service type, booking time, status, and
+ * outcome from Retell's `call_analysis.custom_analysis_data` first,
+ * falling back to `retell_llm_dynamic_variables`.
  */
 
 import type { CallRecord, RetellCall, RetellWebhookEvent } from "./types";
 
-/**
- * Resolves which clinic a call belongs to, or null if it can't be
- * determined safely.
- *
- * FIX: this previously fell back to `call.agent_id` when no
- * `clinic_id` was present in metadata/dynamic variables. That
- * fallback was never actually safe — `call_records.clinic_id` has a
- * foreign-key constraint against `clinics.id` (a Supabase UUID),
- * and `agent_id` is a Retell-generated ID in a completely different
- * ID namespace. It could never satisfy that FK, so any call missing
- * `clinic_id` metadata was GUARANTEED to throw on
- * `callRecordStore.upsert()` — not a rare edge case, a certainty.
- *
- * The real fix is ensuring `clinic_id` is always injected as a
- * default dynamic variable at agent-provisioning time (see
- * lib/retell/provision.ts). This function now returns `null` when
- * that's missing, so the caller (the webhook route) can log and
- * skip the record instead of crashing on every retry.
- */
 function resolveClinicId(call: RetellCall): string | null {
   const fromMetadata = call.metadata?.["clinic_id"];
   const fromDynamic = call.retell_llm_dynamic_variables?.["clinic_id"];
   if (typeof fromMetadata === "string" && fromMetadata) return fromMetadata;
   if (typeof fromDynamic === "string" && fromDynamic) return fromDynamic;
   return null;
+}
+
+function readStringField(
+  custom: Record<string, unknown> | undefined,
+  dyn: Record<string, string>,
+  keys: string[]
+): string | undefined {
+  for (const key of keys) {
+    const customVal = custom?.[key];
+    if (typeof customVal === "string" && customVal.trim()) return customVal.trim();
+    const dynVal = dyn[key];
+    if (typeof dynVal === "string" && dynVal.trim()) return dynVal.trim();
+  }
+  return undefined;
 }
 
 function resolveStatus(event: RetellWebhookEvent, call: RetellCall): CallRecord["status"] {
@@ -53,7 +40,7 @@ function resolveStatus(event: RetellWebhookEvent, call: RetellCall): CallRecord[
     return "Completed";
   }
   if (event === "call_ended") return "Completed";
-  return "Completed"; // call_started rows are provisional; refined on later events
+  return "Completed";
 }
 
 function resolveOutcome(call: RetellCall): CallRecord["outcome"] {
@@ -69,10 +56,13 @@ export function mapRetellCallToRecord(
   call: RetellCall
 ): CallRecord {
   const dyn = call.retell_llm_dynamic_variables ?? {};
+  const custom = call.call_analysis?.custom_analysis_data;
 
-  const patientName = dyn["patient_name"] || dyn["caller_name"] || "Unknown Caller";
-  const serviceType = dyn["service_requested"] || dyn["service_type"] || "General Inquiry";
-  const bookingTime = dyn["booking_time"] || dyn["appointment_time"];
+  const patientName =
+    readStringField(custom, dyn, ["patient_name", "caller_name"]) || "Unknown Caller";
+  const serviceType =
+    readStringField(custom, dyn, ["service_requested", "service_type"]) || "General Inquiry";
+  const bookingTime = readStringField(custom, dyn, ["booking_time", "appointment_time"]);
 
   const startedAt = call.start_timestamp
     ? new Date(call.start_timestamp).toISOString()

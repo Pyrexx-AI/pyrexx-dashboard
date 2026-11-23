@@ -69,6 +69,7 @@ src/app/api/clinic/invite-team-member/route.ts
 src/app/api/clinic/update-profile/route.ts
 src/app/api/dashboard/metrics/route.ts
 src/app/api/dashboard/summary/route.ts
+src/app/api/onboarding/check-email/route.ts
 src/app/api/onboarding/checkout/route.ts
 src/app/api/onboarding/finish/route.ts
 src/app/api/onboarding/start/route.ts
@@ -195,16 +196,6 @@ const eslintConfig = defineConfig([
 export default eslintConfig;
 </file>
 
-<file path="next.config.ts">
-import type { NextConfig } from "next";
-
-const nextConfig: NextConfig = {
-  /* config options here */
-};
-
-export default nextConfig;
-</file>
-
 <file path="postcss.config.mjs">
 const config = {
   plugins: {
@@ -276,90 +267,6 @@ You can check out [the Next.js GitHub repository](https://github.com/vercel/next
 The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
 
 Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
-</file>
-
-<file path="src/app/api/clinic/export-data/route.ts">
-/**
- * GET /api/clinic/export-data?clinicId=...
- * ───────────────────────────────────────────────────────────────
- * Real CSV export of a clinic's call records. Backs
- * ProfilePanel.tsx's "Export Data" button, which previously
- * rendered but did nothing at all.
- *
- * Auth pattern matches /api/dashboard/summary: caller must be an
- * admin, or the owner/staff of the requested clinic.
- */
-import { NextRequest, NextResponse } from "next/server";
-import { createClient } from "@/lib/supabase/server";
-import { callRecordStore } from "@/lib/retell/store";
-
-function csvEscape(value: string | number | null | undefined): string {
-  if (value === null || value === undefined) return "";
-  const str = String(value);
-  if (/[",\n]/.test(str)) {
-    return `"${str.replace(/"/g, '""')}"`;
-  }
-  return str;
-}
-
-export async function GET(req: NextRequest) {
-  const supabase = await createClient();
-  const { data: { user } } = await supabase.auth.getUser();
-
-  if (!user) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-  }
-
-  const clinicId = req.nextUrl.searchParams.get("clinicId");
-  if (!clinicId) {
-    return NextResponse.json({ error: "Missing clinicId" }, { status: 400 });
-  }
-
-  const { data: profile } = await supabase
-    .from("profiles")
-    .select("role, clinic_id")
-    .eq("id", user.id)
-    .single();
-
-  const isAdmin = profile?.role === "admin";
-  const isOwnClinic = profile?.clinic_id === clinicId;
-
-  if (!isAdmin && !isOwnClinic) {
-    return NextResponse.json({ error: "Forbidden: You cannot export another clinic's data." }, { status: 403 });
-  }
-
-  // Covers up to a year back — a hard cap keeps this endpoint fast
-  // and its response size bounded. Pagination/date-range selection
-  // would be the next step if clinics need older history exported.
-  const since = new Date(Date.now() - 365 * 86_400_000).toISOString();
-  const records = await callRecordStore.getCallRecordsInRange(clinicId, since, new Date().toISOString());
-
-  const header = [
-    "Started At", "Patient Name", "Service Type", "Status", "Outcome",
-    "Duration (seconds)", "Booking Time", "Transcript Summary",
-  ];
-  const rows = records.map((r) => [
-    r.startedAt,
-    r.patientName,
-    r.serviceType,
-    r.status,
-    r.outcome ?? "",
-    r.durationMs ? Math.round(r.durationMs / 1000) : "",
-    r.bookingTime ?? "",
-    r.transcriptPreview ?? "",
-  ]);
-
-  const csv = [header, ...rows].map((row) => row.map(csvEscape).join(",")).join("\n");
-  const filename = `call-records-${new Date().toISOString().slice(0, 10)}.csv`;
-
-  return new NextResponse(csv, {
-    status: 200,
-    headers: {
-      "Content-Type": "text/csv; charset=utf-8",
-      "Content-Disposition": `attachment; filename="${filename}"`,
-    },
-  });
-}
 </file>
 
 <file path="src/app/api/clinic/invite-team-member/route.ts">
@@ -576,6 +483,80 @@ export async function GET(req: NextRequest) {
   ]);
 
   return NextResponse.json(computeDashboardMetrics(range, current, previous));
+}
+</file>
+
+<file path="src/app/api/onboarding/check-email/route.ts">
+import { NextRequest, NextResponse } from "next/server";
+import { createAdminClient } from "@/lib/supabase/server";
+
+function isValidEmail(email: string): boolean {
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+}
+
+export async function POST(req: NextRequest) {
+  let email: string | undefined;
+
+  try {
+    const body = await req.json();
+    email = typeof body?.email === "string" ? body.email.trim().toLowerCase() : undefined;
+  } catch {
+    return NextResponse.json({ error: "Invalid JSON payload." }, { status: 400 });
+  }
+
+  if (!email || !isValidEmail(email)) {
+    return NextResponse.json({ error: "A valid email address is required." }, { status: 400 });
+  }
+
+  const supabase = createAdminClient();
+  const supabaseUrlRaw = process.env.NEXT_PUBLIC_SUPABASE_URL;
+  const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+
+  try {
+    // 1. Check existing clinics table for contact_email collision
+    const { data: clinic } = await supabase
+      .from("clinics")
+      .select("id")
+      .eq("contact_email", email)
+      .maybeSingle();
+
+    if (clinic) {
+      return NextResponse.json({ exists: true });
+    }
+
+    // 2. Query Supabase Auth GoTrue admin endpoint to detect registered users
+    if (supabaseUrlRaw && serviceRoleKey) {
+      const supabaseUrl = supabaseUrlRaw.replace(/\/$/, "");
+      const authRes = await fetch(
+        `${supabaseUrl}/auth/v1/admin/users?filter=${encodeURIComponent(email)}`,
+        {
+          headers: {
+            apikey: serviceRoleKey,
+            Authorization: `Bearer ${serviceRoleKey}`,
+          },
+          cache: "no-store",
+        }
+      );
+
+      if (authRes.ok) {
+        const authData = await authRes.json();
+        const users = authData?.users || (Array.isArray(authData) ? authData : []);
+        const exactMatch = users.some(
+          (u: any) => typeof u.email === "string" && u.email.toLowerCase() === email
+        );
+
+        if (exactMatch) {
+          return NextResponse.json({ exists: true });
+        }
+      }
+    }
+
+    return NextResponse.json({ exists: false });
+  } catch (err) {
+    console.error("Email pre-check error:", err);
+    // On unexpected server error, do not trap the user; fail open
+    return NextResponse.json({ exists: false });
+  }
 }
 </file>
 
@@ -994,516 +975,6 @@ export default function AdminSignOutButton() {
     >
       <LogOut size={13} aria-hidden="true" /> Sign Out
     </button>
-  );
-}
-</file>
-
-<file path="src/components/admin/LegalDocManager.tsx">
-"use client";
-
-import React, { useState } from "react";
-import { Upload, FileText, CheckCircle2, AlertCircle, Loader2, Save, FileCode, Sparkles } from "lucide-react";
-import { createClient } from "@/lib/supabase/client";
-
-const DOC_TYPES = [
-  { type: "msa", label: "Master Service Agreement (MSA)" },
-  { type: "sow", label: "Statement of Work (SOW)" },
-  { type: "baa", label: "Business Associate Agreement (BAA)" },
-  { type: "dpa", label: "Data Processing Agreement (DPA)" },
-  { type: "privacy_policy", label: "Privacy Policy" },
-  { type: "terms_of_service", label: "Terms of Service" },
-];
-
-export default function LegalDocManager() {
-  const [selectedType, setSelectedType] = useState("baa");
-  const [title, setTitle] = useState("Business Associate Agreement");
-  const [version, setVersion] = useState("v1.1.0");
-  const [markdown, setMarkdown] = useState("");
-  const [file, setFile] = useState<File | null>(null);
-  
-  const [uploading, setUploading] = useState(false);
-  const [successMsg, setSuccessMsg] = useState<string | null>(null);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
-
-  const handleTypeChange = (typeStr: string) => {
-    setSelectedType(typeStr);
-    const found = DOC_TYPES.find((d) => d.type === typeStr);
-    if (found) setTitle(found.label);
-  };
-
-  const handleFileDrop = (e: React.ChangeEvent<HTMLInputElement>) => {
-    if (e.target.files && e.target.files[0]) {
-      setFile(e.target.files[0]);
-    }
-  };
-
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setUploading(true);
-    setSuccessMsg(null);
-    setErrorMsg(null);
-
-    try {
-      const supabase = createClient();
-      const { data: { session } } = await supabase.auth.getSession();
-
-      const formData = new FormData();
-      formData.append("documentType", selectedType);
-      formData.append("title", title);
-      formData.append("version", version);
-      if (file) formData.append("file", file);
-      if (markdown) formData.append("manualMarkdown", markdown);
-
-      const res = await fetch("/api/admin/legal/upload", {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${session?.access_token || ""}`,
-        },
-        body: formData,
-      });
-
-      const json = await res.json();
-
-      if (!res.ok) {
-        throw new Error(json.error || "Failed to update legal document");
-      }
-
-      setSuccessMsg(`Successfully updated ${title} (${version})!`);
-      setFile(null);
-      setMarkdown("");
-    } catch (err: any) {
-      setErrorMsg(err.message || "An error occurred during document upload.");
-    } finally {
-      setUploading(false);
-    }
-  };
-
-  return (
-    <div className="card p-6 flex flex-col gap-6">
-      <div className="flex items-center justify-between border-b pb-4" style={{ borderColor: "var(--border-subtle)" }}>
-        <div>
-          <h2 className="text-base font-bold" style={{ color: "var(--text-primary)" }}>
-            Legal Documents Manager
-          </h2>
-          <p className="text-xs mt-0.5" style={{ color: "var(--text-muted)" }}>
-            Upload PDF, DOCX, or TXT files to update onboarding agreements dynamically.
-          </p>
-        </div>
-        <span className="badge text-[10px]" style={{ background: "var(--teal-surface)", color: "var(--teal-text)" }}>
-          <Sparkles size={10} /> Dynamic CMS Engine
-        </span>
-      </div>
-
-      <form onSubmit={handleSubmit} className="flex flex-col gap-5">
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-          <div>
-            <label className="block text-xs font-semibold mb-1.5" style={{ color: "var(--text-secondary)" }}>
-              Document Type
-            </label>
-            <select
-              value={selectedType}
-              onChange={(e) => handleTypeChange(e.target.value)}
-              className="w-full px-3 py-2.5 rounded-xl text-sm outline-none cursor-pointer"
-              style={{ background: "var(--bg-sunken)", border: "1px solid var(--border-subtle)", color: "var(--text-primary)" }}
-            >
-              {DOC_TYPES.map((d) => (
-                <option key={d.type} value={d.type}>
-                  {d.label}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <div>
-            <label className="block text-xs font-semibold mb-1.5" style={{ color: "var(--text-secondary)" }}>
-              Document Title
-            </label>
-            <input
-              type="text"
-              value={title}
-              onChange={(e) => setTitle(e.target.value)}
-              required
-              className="w-full px-3 py-2.5 rounded-xl text-sm outline-none"
-              style={{ background: "var(--bg-sunken)", border: "1px solid var(--border-subtle)", color: "var(--text-primary)" }}
-            />
-          </div>
-
-          <div>
-            <label className="block text-xs font-semibold mb-1.5" style={{ color: "var(--text-secondary)" }}>
-              Version Tag
-            </label>
-            <input
-              type="text"
-              value={version}
-              onChange={(e) => setVersion(e.target.value)}
-              required
-              placeholder="v1.1.0"
-              className="w-full px-3 py-2.5 rounded-xl text-sm outline-none"
-              style={{ background: "var(--bg-sunken)", border: "1px solid var(--border-subtle)", color: "var(--text-primary)" }}
-            />
-          </div>
-        </div>
-
-        {/* Drag & Drop File Upload Area (PDF, DOCX, TXT) */}
-        <div>
-          <label className="block text-xs font-semibold mb-1.5" style={{ color: "var(--text-secondary)" }}>
-            Upload File (PDF, DOCX, TXT, MD)
-          </label>
-          <div
-            className="border-2 border-dashed rounded-2xl p-6 text-center flex flex-col items-center justify-center transition-colors cursor-pointer"
-            style={{ background: "var(--bg-sunken)", borderColor: file ? "var(--teal)" : "var(--border-subtle)" }}
-          >
-            <input
-              type="file"
-              accept=".pdf,.docx,.txt,.md"
-              onChange={handleFileDrop}
-              className="hidden"
-              id="legal-file-upload"
-            />
-            <label htmlFor="legal-file-upload" className="cursor-pointer flex flex-col items-center">
-              <Upload size={24} style={{ color: file ? "var(--teal)" : "var(--text-muted)" }} className="mb-2" />
-              {file ? (
-                <div>
-                  <p className="text-xs font-bold" style={{ color: "var(--teal-text)" }}>{file.name}</p>
-                  <p className="text-[10px]" style={{ color: "var(--text-muted)" }}>{(file.size / 1024).toFixed(1)} KB</p>
-                </div>
-              ) : (
-                <div>
-                  <p className="text-xs font-semibold" style={{ color: "var(--text-primary)" }}>
-                    Click to browse or drop a PDF, Word (.docx), or Text document
-                  </p>
-                  <p className="text-[10px] mt-0.5" style={{ color: "var(--text-muted)" }}>
-                    Automatic formatting extraction enabled
-                  </p>
-                </div>
-              )}
-            </label>
-          </div>
-        </div>
-
-        {/* Optional Direct Markdown Editor */}
-        <div>
-          <label className="block text-xs font-semibold mb-1.5" style={{ color: "var(--text-secondary)" }}>
-            Or Paste / Edit Markdown Content Directly
-          </label>
-          <textarea
-            rows={5}
-            value={markdown}
-            onChange={(e) => setMarkdown(e.target.value)}
-            placeholder="# Document Title&#10;&#10;Paste markdown clauses here..."
-            className="w-full p-3 rounded-xl text-xs font-mono outline-none resize-none"
-            style={{ background: "var(--bg-sunken)", border: "1px solid var(--border-subtle)", color: "var(--text-primary)" }}
-          />
-        </div>
-
-        {successMsg && (
-          <div className="flex items-center gap-2 px-3 py-2.5 rounded-xl text-xs" style={{ background: "var(--success-surface)", color: "var(--success-text)" }}>
-            <CheckCircle2 size={14} /> <span>{successMsg}</span>
-          </div>
-        )}
-
-        {errorMsg && (
-          <div className="flex items-center gap-2 px-3 py-2.5 rounded-xl text-xs" style={{ background: "var(--error-surface)", color: "var(--error-text)" }}>
-            <AlertCircle size={14} /> <span>{errorMsg}</span>
-          </div>
-        )}
-
-        <button
-          type="submit"
-          disabled={uploading || (!file && !markdown)}
-          className="flex items-center justify-center gap-2 px-6 py-3 rounded-xl text-sm font-semibold cursor-pointer transition-colors disabled:opacity-50 w-fit"
-          style={{ background: "var(--teal)", color: "#fff" }}
-        >
-          {uploading ? <Loader2 size={16} className="animate-spin" /> : <Save size={16} />}
-          {uploading ? "Publishing Document..." : "Publish Agreement Version"}
-        </button>
-      </form>
-    </div>
-  );
-}
-</file>
-
-<file path="src/components/onboarding/AccountStep.tsx">
-// src/components/onboarding/AccountStep.tsx
-"use client";
-
-import { useState } from "react";
-import { useRouter } from "next/navigation";
-import { Lock, AlertCircle, Loader2, CheckCircle2 } from "lucide-react";
-
-interface AccountStepProps {
-  clinicId: string;
-  contactEmail?: string;
-  /** Called after a successful account creation, before the auto-redirect timer. */
-  onSuccess?: () => void;
-}
-
-export default function AccountStep({ clinicId, contactEmail, onSuccess }: AccountStepProps) {
-  const router = useRouter();
-  const [password, setPassword] = useState("");
-  const [submitting, setSubmitting] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [done, setDone] = useState(false);
-  const [dbFixRequired, setDbFixRequired] = useState(false);
-
-  async function handleSubmit(e: React.FormEvent) {
-    e.preventDefault();
-    if (password.length < 8) {
-      setError("Password must be at least 8 characters.");
-      return;
-    }
-    setSubmitting(true);
-    setError(null);
-
-    try {
-      const res = await fetch("/api/onboarding/finish", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ clinicId, password }),
-      });
-      const json = await res.json();
-
-      if (!res.ok) {
-        if (json.requiresDbFix) {
-          setDbFixRequired(true);
-          setSubmitting(false);
-          return;
-        }
-        setError(json.error || "Something went wrong. Please try again.");
-        setSubmitting(false);
-        return;
-      }
-
-      setDone(true);
-      setSubmitting(false);
-      onSuccess?.();
-      setTimeout(() => router.push("/login"), 2200);
-    } catch {
-      setError("Network error — please check your connection and try again.");
-      setSubmitting(false);
-    }
-  }
-
-  /* ─── The Database Fix View ────────────────────────────────────────────── */
-  if (dbFixRequired) {
-    const sqlSnippet = `-- Fix failing auth.users trigger
-create or replace function public.handle_new_user()
-returns trigger
-language plpgsql
-security definer set search_path = public
-as $$
-begin
-  begin
-    insert into public.profiles (id, clinic_id, role, full_name)
-    values (
-      new.id,
-      nullif(new.raw_user_meta_data->>'clinic_id', '')::uuid,
-      coalesce(new.raw_user_meta_data->>'role', 'owner'),
-      new.raw_user_meta_data->>'full_name'
-    );
-  exception when others then
-    raise log 'Profile creation failed: %', sqlerrm;
-  end;
-  return new;
-end;
-$$;
-
-drop trigger if exists on_auth_user_created on auth.users;
-create trigger on_auth_user_created
-  after insert on auth.users
-  for each row execute procedure public.handle_new_user();`;
-
-    return (
-      <div className="flex flex-col gap-4 py-2">
-        <div className="flex items-center gap-2 text-red-600">
-          <AlertCircle size={22} className="flex-shrink-0" />
-          <h2 className="text-base font-bold leading-tight">Database Configuration Needed</h2>
-        </div>
-        
-        <p className="text-xs leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-          Your Supabase instance is blocking user creation due to a failing background database trigger. 
-          To fix this permanently, run the following SQL snippet in your Supabase SQL Editor:
-        </p>
-
-        <div className="relative">
-          <pre className="p-4 rounded-xl text-[10px] overflow-x-auto custom-scroll" style={{ background: "#1E1E1E", color: "#48C4C6" }}>
-            <code>{sqlSnippet}</code>
-          </pre>
-        </div>
-
-        <button
-          onClick={(e) => { setDbFixRequired(false); handleSubmit(e); }}
-          className="w-full flex items-center justify-center gap-2 py-3 mt-1 rounded-xl text-sm font-semibold cursor-pointer transition-colors"
-          style={{ background: "var(--teal)", color: "#fff" }}
-        >
-          I've run the SQL, try signing up again
-        </button>
-      </div>
-    );
-  }
-
-  if (done) {
-    return (
-      <div className="flex flex-col items-center text-center gap-3 py-6">
-        <div className="w-14 h-14 rounded-2xl flex items-center justify-center" style={{ background: "var(--success-surface)" }}>
-          <CheckCircle2 size={28} style={{ color: "var(--success-text)" }} aria-hidden="true" />
-        </div>
-        <div>
-          <h2 className="text-lg font-bold" style={{ color: "var(--text-primary)" }}>You're all set!</h2>
-          <p className="text-sm mt-1.5 leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-            Your account is ready. Our team is now setting up your AI Receptionist
-            — we'll email you as soon as it's connected, usually within 1 business day.
-          </p>
-        </div>
-        <p className="text-xs" style={{ color: "var(--text-muted)" }}>Redirecting to sign in…</p>
-      </div>
-    );
-  }
-
-  return (
-    <form onSubmit={handleSubmit} className="flex flex-col gap-4">
-      <div>
-        <h2 className="text-base font-bold" style={{ color: "var(--text-primary)" }}>Create your login</h2>
-        <p className="text-xs mt-0.5" style={{ color: "var(--text-muted)" }}>
-          {contactEmail ? `You'll use ${contactEmail} to sign in.` : "Almost done — set a password for your dashboard."}
-        </p>
-      </div>
-
-      <div>
-        <label className="block text-xs font-semibold mb-1.5" style={{ color: "var(--text-secondary)" }}>Password</label>
-        <div className="relative">
-          <Lock size={15} className="absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" style={{ color: "var(--text-muted)" }} aria-hidden="true" />
-          <input
-            type="password"
-            required
-            minLength={8}
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-            placeholder="••••••••"
-            className="w-full pl-9 pr-3 py-2.5 rounded-xl text-sm outline-none transition-colors"
-            style={{ background: "var(--bg-sunken)", border: "1px solid var(--border-subtle)", color: "var(--text-primary)" }}
-          />
-        </div>
-        <p className="text-[11px] mt-1" style={{ color: "var(--text-muted)" }}>At least 8 characters.</p>
-      </div>
-
-      {error && (
-        <div className="flex items-start gap-2 px-3 py-2.5 rounded-xl text-xs" style={{ background: "var(--error-surface)", color: "var(--error-text)" }} role="alert">
-          <AlertCircle size={14} className="flex-shrink-0 mt-0.5" aria-hidden="true" />
-          <span>{error}</span>
-        </div>
-      )}
-
-      <button
-        type="submit"
-        disabled={submitting || password.length < 8}
-        className="flex items-center justify-center gap-1.5 px-5 py-2.5 rounded-xl text-sm font-semibold cursor-pointer transition-colors disabled:opacity-60 disabled:cursor-not-allowed"
-        style={{ background: "var(--teal)", color: "#fff" }}
-      >
-        {submitting && <Loader2 size={14} className="animate-spin" aria-hidden="true" />}
-        {submitting ? "Creating account…" : "Create Account"}
-      </button>
-    </form>
-  );
-}
-</file>
-
-<file path="src/components/onboarding/EmbeddedCheckout.tsx">
-"use client";
-
-/**
- * EmbeddedCheckout
- * ───────────────────────────────────────────────────────────────
- * Mounts Dodo's checkout INLINE inside the onboarding wizard, rather
- * than redirecting away to a hosted page. Uses the `dodopayments-checkout`
- * npm package (separate from the server-side `dodopayments` SDK) —
- * verified directly against its installed type definitions:
- *
- *   DodoPayments.Initialize({ mode, displayType, onEvent })
- *   DodoPayments.Checkout.open({ checkoutUrl, elementId, options })
- *
- * IMPORTANT — there is no confirmed "checkout.success" event in this
- * SDK. Dodo's own guidance (and ours, accordingly) is to never gate
- * dashboard access purely on a frontend event — the webhook handler
- * (api/webhooks/dodo/route.ts) is the actual source of truth for
- * "did this subscription activate", since it's server-to-server and
- * can't be spoofed or missed by a closed tab. This component's job
- * is purely to advance the wizard's UI step when the checkout iframe
- * closes — NOT to claim the payment succeeded.
- */
-import { useEffect, useRef, useState } from "react";
-import { Loader2 } from "lucide-react";
-
-interface EmbeddedCheckoutProps {
-  checkoutUrl: string;
-  onClosed: () => void;
-}
-
-export default function EmbeddedCheckout({ checkoutUrl, onClosed }: EmbeddedCheckoutProps) {
-  const containerRef = useRef<HTMLDivElement>(null);
-  const elementId = "dodo-checkout-inline";
-  const [sdkReady, setSdkReady] = useState(false);
-  const [sdkError, setSdkError] = useState<string | null>(null);
-
-  useEffect(() => {
-    let cancelled = false;
-
-    async function mount() {
-      try {
-        const { DodoPayments } = await import("dodopayments-checkout");
-
-        DodoPayments.Initialize({
-          mode: process.env.NEXT_PUBLIC_DODO_MODE === "live" ? "live" : "test",
-          displayType: "inline",
-          onEvent: (event) => {
-            if (event.event_type === "checkout.closed") {
-              onClosed();
-            }
-            if (event.event_type === "checkout.error") {
-              setSdkError("Something went wrong loading payment. Please try again.");
-            }
-          },
-        });
-
-        if (cancelled) return;
-
-        DodoPayments.Checkout.open({
-          checkoutUrl,
-          elementId,
-        });
-
-        setSdkReady(true);
-      } catch (err) {
-        console.error("Failed to load Dodo checkout SDK:", err);
-        if (!cancelled) setSdkError("Could not load the payment form. Please refresh and try again.");
-      }
-    }
-
-    mount();
-    return () => {
-      cancelled = true;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [checkoutUrl]);
-
-  if (sdkError) {
-    return (
-      <div className="rounded-xl p-4 text-sm" style={{ background: "var(--error-surface)", color: "var(--error-text)" }} role="alert">
-        {sdkError}
-      </div>
-    );
-  }
-
-  return (
-    <div className="relative w-full" style={{ minHeight: 420 }}>
-      {!sdkReady && (
-        <div className="absolute inset-0 flex flex-col items-center justify-center gap-2">
-          <Loader2 size={22} className="animate-spin" style={{ color: "var(--teal)" }} aria-hidden="true" />
-          <p className="text-xs font-medium" style={{ color: "var(--text-muted)" }}>Loading secure payment form…</p>
-        </div>
-      )}
-      <div id={elementId} ref={containerRef} className="w-full" style={{ minHeight: 420 }} />
-    </div>
   );
 }
 </file>
@@ -2688,6 +2159,19 @@ create policy "signed_agreements_select_own_or_admin" on public.signed_agreement
 }
 </file>
 
+<file path="next.config.ts">
+import type { NextConfig } from "next";
+
+const nextConfig: NextConfig = {
+  // Prevent Next.js and Turbopack from bundling pdf-parse and pdfjs-dist into
+  // compiled server chunks, allowing Node.js to resolve them from node_modules
+  // where global polyfills and shims take effect properly.
+  serverExternalPackages: ["pdf-parse"],
+};
+
+export default nextConfig;
+</file>
+
 <file path="src/app/admin/legal/page.tsx">
 import React from "react";
 import LegalDocManager from "@/components/admin/LegalDocManager";
@@ -2712,224 +2196,115 @@ export default function AdminLegalPage() {
 }
 </file>
 
-<file path="src/app/api/admin/legal/upload/route.ts">
-import { NextRequest, NextResponse } from "next/server";
-import { createAdminClient } from "@/lib/supabase/server";
-import mammoth from "mammoth";
-import { PDFParse } from "pdf-parse";
-
-const MAX_UPLOAD_BYTES = 15 * 1024 * 1024; // 15MB — generous for a text-based legal doc, cheap guard against pathological uploads
-
+<file path="src/app/api/clinic/export-data/route.ts">
 /**
- * Converts mammoth's DOCX→HTML output into the markdown subset that
- * DocumentSigner.tsx's `renderMarkdown()` already knows how to
- * render (h1/h2/h3 via "#"/"##"/"###", "- " list items, "**bold**",
- * "---" rules, blank-line-separated paragraphs).
+ * GET /api/clinic/export-data?clinicId=...
+ * ───────────────────────────────────────────────────────────────
+ * Real CSV export of a clinic's call records. Backs ProfilePanel.tsx's
+ * "Export Data" button.
  *
- * This is intentionally small and lossy (no nested lists, no
- * tables, no links) — legal documents uploaded here are
- * headings + paragraphs + occasional bold/list text, and that's
- * what the reader actually needs to render correctly.
+ * SECURITY: Includes protection against Spreadsheet Formula Injection
+ * (CWE-1236 / CSV Injection) by prefixing leading arithmetic and formula
+ * operators with a single apostrophe.
+ *
+ * Auth pattern matches /api/dashboard/summary: caller must be an
+ * admin, or the owner/staff of the requested clinic.
  */
-function docxHtmlToMarkdown(html: string): string {
-  return html
-    .replace(/<h1[^>]*>(.*?)<\/h1>/gi, "\n# $1\n")
-    .replace(/<h2[^>]*>(.*?)<\/h2>/gi, "\n## $1\n")
-    .replace(/<h3[^>]*>(.*?)<\/h3>/gi, "\n### $1\n")
-    .replace(/<li[^>]*>(.*?)<\/li>/gi, "- $1\n")
-    .replace(/<\/?(ul|ol)[^>]*>/gi, "\n")
-    .replace(/<hr\s*\/?>/gi, "\n---\n")
-    .replace(/<strong[^>]*>(.*?)<\/strong>/gi, "**$1**")
-    .replace(/<b[^>]*>(.*?)<\/b>/gi, "**$1**")
-    .replace(/<em[^>]*>(.*?)<\/em>/gi, "*$1*")
-    .replace(/<i[^>]*>(.*?)<\/i>/gi, "*$1*")
-    .replace(/<p[^>]*>(.*?)<\/p>/gi, "$1\n\n")
-    .replace(/<br\s*\/?>/gi, "\n")
-    .replace(/<[^>]+>/g, "") // strip anything else mammoth emitted (spans, images, etc.)
-    .replace(/&amp;/g, "&")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&nbsp;/g, " ")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
-}
+import { NextRequest, NextResponse } from "next/server";
+import { createClient } from "@/lib/supabase/server";
+import { callRecordStore } from "@/lib/retell/store";
 
 /**
- * Turns pdf-parse's raw extracted text into paragraph-separated
- * markdown, stripping the "-- N of M --" page-break markers
- * pdf-parse inserts between pages.
+ * Escapes CSV special characters and neutralizes Spreadsheet Formula Injection.
  */
-function pdfTextToMarkdown(title: string, rawText: string): string {
-  const cleaned = rawText
-    .split("\n")
-    .filter((line) => !/^--\s*\d+\s*of\s*\d+\s*--$/.test(line.trim()))
-    .join("\n")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
+function csvEscape(value: string | number | null | undefined): string {
+  if (value === null || value === undefined) return "";
+  let str = String(value);
 
-  if (!cleaned) return "";
-  return `# ${title}\n\n${cleaned}`;
+  // Neutralize CSV Formula Injection: prefix cells starting with =, +, -, @, \t, \r with '
+  if (/^[=+\-@\t\r]/.test(str)) {
+    str = `'${str}`;
+  }
+
+  if (/[",\n\r]/.test(str)) {
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
 }
 
-export async function POST(req: NextRequest) {
-  try {
-    const supabase = createAdminClient();
+export async function GET(req: NextRequest) {
+  const supabase = await createClient();
+  const { data: { user } } = await supabase.auth.getUser();
 
-    // Verify calling user is an Admin
-    const authHeader = req.headers.get("authorization");
-    const { data: { user }, error: userError } = await supabase.auth.getUser(authHeader?.replace("Bearer ", "") || "");
-
-    if (userError || !user) {
-      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-    }
-
-    const { data: profile } = await supabase
-      .from("profiles")
-      .select("role")
-      .eq("id", user.id)
-      .single();
-
-    if (profile?.role !== "admin") {
-      return NextResponse.json({ error: "Forbidden: Admin access required" }, { status: 403 });
-    }
-
-    const formData = await req.formData();
-    const file = formData.get("file") as File | null;
-    const documentType = formData.get("documentType") as string;
-    const title = formData.get("title") as string;
-    const version = formData.get("version") as string || "v1.0.0";
-    const manualMarkdown = formData.get("manualMarkdown") as string | null;
-
-    if (!documentType || !title) {
-      return NextResponse.json({ error: "Missing documentType or title" }, { status: 400 });
-    }
-
-    if (file && file.size > MAX_UPLOAD_BYTES) {
-      return NextResponse.json({ error: `File too large — limit is ${MAX_UPLOAD_BYTES / (1024 * 1024)}MB` }, { status: 413 });
-    }
-
-    let markdownContent = manualMarkdown || "";
-    let fileUrl: string | null = null;
-    let fileType: string | null = null;
-
-    // Process uploaded file if provided (.pdf, .docx, .txt, .md)
-    if (file) {
-      fileType = file.name.split(".").pop()?.toLowerCase() || null;
-      const arrayBuffer = await file.arrayBuffer();
-      const buffer = Buffer.from(arrayBuffer);
-
-      if (fileType === "txt" || fileType === "md") {
-        markdownContent = buffer.toString("utf-8");
-      } else if (fileType === "docx") {
-        /*
-         * REAL EXTRACTION (previously this ran a regex over the raw
-         * file bytes as if a .docx were plain XML text — but .docx
-         * is a ZIP archive, so that regex could never match real
-         * content and silently produced a placeholder every time.
-         * mammoth actually unzips the archive and reads
-         * word/document.xml properly.
-         */
-        try {
-          const { value: html, messages } = await mammoth.convertToHtml({ buffer });
-          if (messages.some((m) => m.type === "error")) {
-            console.warn(`DOCX conversion warnings for "${file.name}":`, messages);
-          }
-          markdownContent = docxHtmlToMarkdown(html);
-        } catch (docxErr) {
-          console.error(`DOCX extraction failed for "${file.name}":`, docxErr);
-          return NextResponse.json(
-            { error: "Could not read this .docx file — it may be corrupted or password-protected. Try re-saving it and uploading again." },
-            { status: 422 }
-          );
-        }
-
-        if (!markdownContent.trim()) {
-          return NextResponse.json(
-            { error: "No readable text found in this .docx file." },
-            { status: 422 }
-          );
-        }
-      } else if (fileType === "pdf") {
-        /*
-         * REAL EXTRACTION (previously this never parsed the PDF at
-         * all — it stored a placeholder string telling the reader
-         * to "review the official PDF version," meaning nothing was
-         * ever actually shown to clients signing this document).
-         */
-        let parser: PDFParse | null = null;
-        try {
-          parser = new PDFParse({ data: buffer });
-          const result = await parser.getText();
-          markdownContent = pdfTextToMarkdown(title, result.text);
-        } catch (pdfErr) {
-          console.error(`PDF extraction failed for "${file.name}":`, pdfErr);
-          return NextResponse.json(
-            { error: "Could not read this PDF — it may be a scanned image without a text layer, encrypted, or corrupted." },
-            { status: 422 }
-          );
-        } finally {
-          if (parser) await parser.destroy();
-        }
-
-        if (!markdownContent.trim()) {
-          return NextResponse.json(
-            { error: "No extractable text found in this PDF — it may be a scanned image. Try the manual markdown field instead." },
-            { status: 422 }
-          );
-        }
-      }
-
-      // Save original binary file to Supabase Storage if configured
-      try {
-        const fileName = `${documentType}-${Date.now()}.${fileType}`;
-        const { data: storageData, error: storageErr } = await supabase.storage
-          .from("agreements-vault")
-          .upload(fileName, buffer, {
-            contentType: file.type,
-            upsert: true,
-          });
-
-        if (!storageErr && storageData) {
-          fileUrl = storageData.path;
-        }
-      } catch (storageException) {
-        console.warn("Supabase Storage upload warning (falling back to database record only):", storageException);
-      }
-    }
-
-    if (!markdownContent.trim()) {
-      return NextResponse.json({ error: "No content provided in file or markdown body" }, { status: 400 });
-    }
-
-    // Upsert into legal_documents table
-    const { data: updatedDoc, error: dbError } = await supabase
-      .from("legal_documents")
-      .upsert(
-        {
-          type: documentType,
-          title,
-          version,
-          content_markdown: markdownContent,
-          file_url: fileUrl,
-          file_type: fileType,
-          is_active: true,
-          updated_at: new Date().toISOString(),
-        },
-        { onConflict: "type" }
-      )
-      .select("*")
-      .single();
-
-    if (dbError) {
-      console.error("Database update error:", dbError);
-      return NextResponse.json({ error: dbError.message }, { status: 500 });
-    }
-
-    return NextResponse.json({ success: true, document: updatedDoc });
-  } catch (err: any) {
-    console.error("Legal document upload exception:", err);
-    return NextResponse.json({ error: err.message || "Internal server error" }, { status: 500 });
+  if (!user) {
+    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
+
+  const clinicId = req.nextUrl.searchParams.get("clinicId");
+  if (!clinicId) {
+    return NextResponse.json({ error: "Missing clinicId" }, { status: 400 });
+  }
+
+  const { data: profile } = await supabase
+    .from("profiles")
+    .select("role, clinic_id")
+    .eq("id", user.id)
+    .single();
+
+  const isAdmin = profile?.role === "admin";
+  const isOwnClinic = profile?.clinic_id === clinicId;
+
+  if (!isAdmin && !isOwnClinic) {
+    return NextResponse.json(
+      { error: "Forbidden: You cannot export another clinic's data." },
+      { status: 403 }
+    );
+  }
+
+  // Covers records up to one year back to keep response sizes bounded
+  const since = new Date(Date.now() - 365 * 86_400_000).toISOString();
+  const records = await callRecordStore.getCallRecordsInRange(
+    clinicId,
+    since,
+    new Date().toISOString()
+  );
+
+  const header = [
+    "Started At",
+    "Patient Name",
+    "Service Type",
+    "Status",
+    "Outcome",
+    "Duration (seconds)",
+    "Booking Time",
+    "Transcript Summary",
+  ];
+
+  const rows = records.map((r) => [
+    r.startedAt,
+    r.patientName,
+    r.serviceType,
+    r.status,
+    r.outcome ?? "",
+    r.durationMs ? Math.round(r.durationMs / 1000) : "",
+    r.bookingTime ?? "",
+    r.transcriptPreview ?? "",
+  ]);
+
+  const csv = [header, ...rows]
+    .map((row) => row.map(csvEscape).join(","))
+    .join("\r\n");
+
+  const filename = `call-records-${new Date().toISOString().slice(0, 10)}.csv`;
+
+  return new NextResponse(csv, {
+    status: 200,
+    headers: {
+      "Content-Type": "text/csv; charset=utf-8",
+      "Content-Disposition": `attachment; filename="${filename}"`,
+      "Cache-Control": "no-store, no-cache, must-revalidate",
+    },
+  });
 }
 </file>
 
@@ -3173,6 +2548,242 @@ export async function POST(req: NextRequest) {
  */
 export async function GET() {
   return NextResponse.json({ error: "Method not allowed" }, { status: 405 });
+}
+</file>
+
+<file path="src/components/admin/LegalDocManager.tsx">
+"use client";
+
+import React, { useState } from "react";
+import { Upload, CheckCircle2, AlertCircle, Loader2, Save, Sparkles } from "lucide-react";
+import { createClient } from "@/lib/supabase/client";
+
+const DOC_TYPES = [
+  { type: "msa", label: "Master Service Agreement (MSA)" },
+  { type: "sow", label: "Statement of Work (SOW)" },
+  { type: "baa", label: "Business Associate Agreement (BAA)" },
+  { type: "dpa", label: "Data Processing Agreement (DPA)" },
+  { type: "privacy_policy", label: "Privacy Policy" },
+  { type: "terms_of_service", label: "Terms of Service" },
+];
+
+export default function LegalDocManager() {
+  const [selectedType, setSelectedType] = useState("baa");
+  const [title, setTitle] = useState("Business Associate Agreement");
+  const [version, setVersion] = useState("v1.1.0");
+  const [markdown, setMarkdown] = useState("");
+  const [file, setFile] = useState<File | null>(null);
+
+  const [uploading, setUploading] = useState(false);
+  const [successMsg, setSuccessMsg] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const handleTypeChange = (typeStr: string) => {
+    setSelectedType(typeStr);
+    const found = DOC_TYPES.find((d) => d.type === typeStr);
+    if (found) setTitle(found.label);
+  };
+
+  const handleFileDrop = (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (e.target.files && e.target.files[0]) {
+      setFile(e.target.files[0]);
+    }
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setUploading(true);
+    setSuccessMsg(null);
+    setErrorMsg(null);
+
+    try {
+      const supabase = createClient();
+      const { data: { session } } = await supabase.auth.getSession();
+
+      const formData = new FormData();
+      formData.append("documentType", selectedType);
+      formData.append("title", title);
+      formData.append("version", version);
+      if (file) formData.append("file", file);
+      if (markdown) formData.append("manualMarkdown", markdown);
+
+      const res = await fetch("/api/admin/legal/upload", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${session?.access_token || ""}`,
+        },
+        body: formData,
+      });
+
+      // Safely read response text first to handle non-JSON HTML error pages gracefully
+      const rawText = await res.text();
+      let json: any = null;
+      try {
+        json = JSON.parse(rawText);
+      } catch {
+        // Response was not JSON (e.g. 500 HTML error page, 413, or gateway timeout)
+      }
+
+      if (!res.ok) {
+        const fallbackMsg =
+          res.status === 413
+            ? "File exceeds the 15MB upload limit."
+            : `Upload failed (Status ${res.status}). Please check server logs or paste Markdown directly.`;
+        throw new Error(json?.error || fallbackMsg);
+      }
+
+      setSuccessMsg(`Successfully updated ${title} (${version})!`);
+      setFile(null);
+      setMarkdown("");
+    } catch (err: any) {
+      setErrorMsg(err.message || "An unexpected error occurred during document upload.");
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  return (
+    <div className="card p-6 flex flex-col gap-6">
+      <div className="flex items-center justify-between border-b pb-4" style={{ borderColor: "var(--border-subtle)" }}>
+        <div>
+          <h2 className="text-base font-bold" style={{ color: "var(--text-primary)" }}>
+            Legal Documents Manager
+          </h2>
+          <p className="text-xs mt-0.5" style={{ color: "var(--text-muted)" }}>
+            Upload PDF, DOCX, or TXT files to update onboarding agreements dynamically.
+          </p>
+        </div>
+        <span className="badge text-[10px]" style={{ background: "var(--teal-surface)", color: "var(--teal-text)" }}>
+          <Sparkles size={10} /> Dynamic CMS Engine
+        </span>
+      </div>
+
+      <form onSubmit={handleSubmit} className="flex flex-col gap-5">
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+          <div>
+            <label className="block text-xs font-semibold mb-1.5" style={{ color: "var(--text-secondary)" }}>
+              Document Type
+            </label>
+            <select
+              value={selectedType}
+              onChange={(e) => handleTypeChange(e.target.value)}
+              className="w-full px-3 py-2.5 rounded-xl text-sm outline-none cursor-pointer"
+              style={{ background: "var(--bg-sunken)", border: "1px solid var(--border-subtle)", color: "var(--text-primary)" }}
+            >
+              {DOC_TYPES.map((d) => (
+                <option key={d.type} value={d.type}>
+                  {d.label}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div>
+            <label className="block text-xs font-semibold mb-1.5" style={{ color: "var(--text-secondary)" }}>
+              Document Title
+            </label>
+            <input
+              type="text"
+              value={title}
+              onChange={(e) => setTitle(e.target.value)}
+              required
+              className="w-full px-3 py-2.5 rounded-xl text-sm outline-none"
+              style={{ background: "var(--bg-sunken)", border: "1px solid var(--border-subtle)", color: "var(--text-primary)" }}
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs font-semibold mb-1.5" style={{ color: "var(--text-secondary)" }}>
+              Version Tag
+            </label>
+            <input
+              type="text"
+              value={version}
+              onChange={(e) => setVersion(e.target.value)}
+              required
+              placeholder="v1.1.0"
+              className="w-full px-3 py-2.5 rounded-xl text-sm outline-none"
+              style={{ background: "var(--bg-sunken)", border: "1px solid var(--border-subtle)", color: "var(--text-primary)" }}
+            />
+          </div>
+        </div>
+
+        {/* File Upload Area */}
+        <div>
+          <label className="block text-xs font-semibold mb-1.5" style={{ color: "var(--text-secondary)" }}>
+            Upload File (PDF, DOCX, TXT, MD)
+          </label>
+          <div
+            className="border-2 border-dashed rounded-2xl p-6 text-center flex flex-col items-center justify-center transition-colors cursor-pointer"
+            style={{ background: "var(--bg-sunken)", borderColor: file ? "var(--teal)" : "var(--border-subtle)" }}
+          >
+            <input
+              type="file"
+              accept=".pdf,.docx,.txt,.md"
+              onChange={handleFileDrop}
+              className="hidden"
+              id="legal-file-upload"
+            />
+            <label htmlFor="legal-file-upload" className="cursor-pointer flex flex-col items-center">
+              <Upload size={24} style={{ color: file ? "var(--teal)" : "var(--text-muted)" }} className="mb-2" />
+              {file ? (
+                <div>
+                  <p className="text-xs font-bold" style={{ color: "var(--teal-text)" }}>{file.name}</p>
+                  <p className="text-[10px]" style={{ color: "var(--text-muted)" }}>{(file.size / 1024).toFixed(1)} KB</p>
+                </div>
+              ) : (
+                <div>
+                  <p className="text-xs font-semibold" style={{ color: "var(--text-primary)" }}>
+                    Click to browse or drop a PDF, Word (.docx), or Text document
+                  </p>
+                  <p className="text-[10px] mt-0.5" style={{ color: "var(--text-muted)" }}>
+                    Automatic formatting and markdown extraction enabled
+                  </p>
+                </div>
+              )}
+            </label>
+          </div>
+        </div>
+
+        {/* Optional Direct Markdown Editor */}
+        <div>
+          <label className="block text-xs font-semibold mb-1.5" style={{ color: "var(--text-secondary)" }}>
+            Or Paste / Edit Markdown Content Directly
+          </label>
+          <textarea
+            rows={5}
+            value={markdown}
+            onChange={(e) => setMarkdown(e.target.value)}
+            placeholder="# Document Title&#10;&#10;Paste markdown clauses here..."
+            className="w-full p-3 rounded-xl text-xs font-mono outline-none resize-none"
+            style={{ background: "var(--bg-sunken)", border: "1px solid var(--border-subtle)", color: "var(--text-primary)" }}
+          />
+        </div>
+
+        {successMsg && (
+          <div className="flex items-center gap-2 px-3 py-2.5 rounded-xl text-xs" style={{ background: "var(--success-surface)", color: "var(--success-text)" }}>
+            <CheckCircle2 size={14} /> <span>{successMsg}</span>
+          </div>
+        )}
+
+        {errorMsg && (
+          <div className="flex items-center gap-2 px-3 py-2.5 rounded-xl text-xs" style={{ background: "var(--error-surface)", color: "var(--error-text)" }}>
+            <AlertCircle size={14} /> <span>{errorMsg}</span>
+          </div>
+        )}
+
+        <button
+          type="submit"
+          disabled={uploading || (!file && !markdown)}
+          className="flex items-center justify-center gap-2 px-6 py-3 rounded-xl text-sm font-semibold cursor-pointer transition-colors disabled:opacity-50 w-fit"
+          style={{ background: "var(--teal)", color: "#fff" }}
+        >
+          {uploading ? <Loader2 size={16} className="animate-spin" /> : <Save size={16} />}
+          {uploading ? "Publishing Document..." : "Publish Agreement Version"}
+        </button>
+      </form>
+    </div>
+  );
 }
 </file>
 
@@ -3591,110 +3202,306 @@ export default function LogoMark({ size = 36, className = "" }: LogoMarkProps) {
 }
 </file>
 
-<file path="src/lib/dodo/client.ts">
-/**
- * Dodo Payments — API Client
- * ───────────────────────────────────────────────────────────────
- * Uses the real `dodopayments` server SDK (already in package.json).
- * Replaces an earlier draft that hand-rolled fetch() calls against
- * guessed endpoint shapes.
- *
- * Verified API surface (Dodo's Checkout Sessions API, the modern
- * replacement for the deprecated Subscriptions/Payments-with-
- * payment_link flow) — confirmed directly against the installed
- * `dodopayments` package's .d.ts files, not just documentation:
- *
- *   client.checkoutSessions.create({
- *     product_cart: [{ product_id, quantity }],
- *     customer: { email, name },
- *     return_url,
- *     metadata: {...},
- *   })
- *   → { session_id, checkout_url, client_secret, payment_id, publishable_key }
- *
- * `checkout_url` is what the browser is sent to (or what the
- * frontend embed SDK, `dodopayments-checkout`, opens inline/as an
- * overlay — see the onboarding wizard's payment step).
- */
-import DodoPayments from "dodopayments";
+<file path="src/components/onboarding/AccountStep.tsx">
+"use client";
 
-function getClient() {
-  return new DodoPayments({
-    bearerToken: process.env.DODO_API_KEY!,
-    environment: process.env.DODO_ENVIRONMENT === "live_mode" ? "live_mode" : "test_mode",
-  });
-}
+import { useState } from "react";
+import { useRouter } from "next/navigation";
+import { Lock, AlertCircle, Loader2, CheckCircle2, AlertTriangle } from "lucide-react";
 
-export interface CreateCheckoutParams {
+interface AccountStepProps {
   clinicId: string;
-  clinicName: string;
-  contactEmail: string;
-  /** Dodo product ID for the selected plan tier — see lib/plans.ts. */
-  productId: string;
-  returnUrl: string;
+  contactEmail?: string;
+  paymentPending?: boolean;
+  /** Called after a successful account creation, before the auto-redirect timer. */
+  onSuccess?: () => void;
 }
 
-export interface DodoCheckoutSession {
-  sessionId: string;
-  checkoutUrl: string;
-}
+export default function AccountStep({
+  clinicId,
+  contactEmail,
+  paymentPending = false,
+  onSuccess,
+}: AccountStepProps) {
+  const router = useRouter();
+  const [password, setPassword] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [done, setDone] = useState(false);
+  const [dbFixRequired, setDbFixRequired] = useState(false);
 
-/**
- * Creates a Dodo Payments checkout session for a clinic's monthly
- * subscription. `metadata.clinic_id` round-trips through every
- * webhook event Dodo fires for this session, so
- * api/webhooks/dodo/route.ts can map the event back to the right
- * clinic row without guessing from email/name.
- */
-export async function createCheckoutSession(
-  params: CreateCheckoutParams
-): Promise<DodoCheckoutSession> {
-  const client = getClient();
+  async function handleSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    if (password.length < 8) {
+      setError("Password must be at least 8 characters.");
+      return;
+    }
+    setSubmitting(true);
+    setError(null);
 
-  const session = await client.checkoutSessions.create({
-    product_cart: [{ product_id: params.productId, quantity: 1 }],
-    customer: {
-      email: params.contactEmail,
-      name: params.clinicName,
-    },
-    metadata: { clinic_id: params.clinicId },
-    return_url: params.returnUrl,
-  });
+    try {
+      const res = await fetch("/api/onboarding/finish", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ clinicId, password }),
+      });
+      const json = await res.json();
 
-  // The SDK types `checkout_url` as `string | null | undefined` —
-  // it's only ever absent/null when `confirm: true` was passed
-  // (synchronous payment confirmation, which this app doesn't use).
-  // Fail loudly here rather than silently return an unusable session,
-  // since the call sites can't redirect anywhere useful without it.
-  if (!session.checkout_url) {
-    throw new Error("Dodo checkout session created but no checkout_url was returned");
+      if (!res.ok) {
+        if (json.requiresDbFix) {
+          setDbFixRequired(true);
+          setSubmitting(false);
+          return;
+        }
+        setError(json.error || "Something went wrong. Please try again.");
+        setSubmitting(false);
+        return;
+      }
+
+      setDone(true);
+      setSubmitting(false);
+      onSuccess?.();
+      setTimeout(() => router.push("/login"), 2200);
+    } catch {
+      setError("Network error — please check your connection and try again.");
+      setSubmitting(false);
+    }
   }
 
-  return {
-    sessionId: session.session_id,
-    checkoutUrl: session.checkout_url,
-  };
+  if (dbFixRequired) {
+    const sqlSnippet = `-- Fix failing auth.users trigger
+create or replace function public.handle_new_user()
+returns trigger
+language plpgsql
+security definer set search_path = public
+as $$
+begin
+  begin
+    insert into public.profiles (id, clinic_id, role, full_name)
+    values (
+      new.id,
+      nullif(new.raw_user_meta_data->>'clinic_id', '')::uuid,
+      coalesce(new.raw_user_meta_data->>'role', 'owner'),
+      new.raw_user_meta_data->>'full_name'
+    );
+  exception when others then
+    raise log 'Profile creation failed: %', sqlerrm;
+  end;
+  return new;
+end;
+$$;
+
+drop trigger if exists on_auth_user_created on auth.users;
+create trigger on_auth_user_created
+  after insert on auth.users
+  for each row execute procedure public.handle_new_user();`;
+
+    return (
+      <div className="flex flex-col gap-4 py-2">
+        <div className="flex items-center gap-2 text-red-600">
+          <AlertCircle size={22} className="flex-shrink-0" />
+          <h2 className="text-base font-bold leading-tight">Database Configuration Needed</h2>
+        </div>
+
+        <p className="text-xs leading-relaxed" style={{ color: "var(--text-secondary)" }}>
+          Your Supabase instance is blocking user creation due to a failing background database trigger.
+          To fix this permanently, run the following SQL snippet in your Supabase SQL Editor:
+        </p>
+
+        <div className="relative">
+          <pre className="p-4 rounded-xl text-[10px] overflow-x-auto custom-scroll" style={{ background: "#1E1E1E", color: "#48C4C6" }}>
+            <code>{sqlSnippet}</code>
+          </pre>
+        </div>
+
+        <button
+          onClick={(e) => {
+            setDbFixRequired(false);
+            handleSubmit(e);
+          }}
+          className="w-full flex items-center justify-center gap-2 py-3 mt-1 rounded-xl text-sm font-semibold cursor-pointer transition-colors"
+          style={{ background: "var(--teal)", color: "#fff" }}
+        >
+          I've run the SQL, try signing up again
+        </button>
+      </div>
+    );
+  }
+
+  if (done) {
+    return (
+      <div className="flex flex-col items-center text-center gap-3 py-6">
+        <div className="w-14 h-14 rounded-2xl flex items-center justify-center" style={{ background: "var(--success-surface)" }}>
+          <CheckCircle2 size={28} style={{ color: "var(--success-text)" }} aria-hidden="true" />
+        </div>
+        <div>
+          <h2 className="text-lg font-bold" style={{ color: "var(--text-primary)" }}>You're all set!</h2>
+          <p className="text-sm mt-1.5 leading-relaxed" style={{ color: "var(--text-secondary)" }}>
+            {paymentPending
+              ? "Your dashboard account is ready. You can log in now and activate your AI Receptionist plan whenever you are ready."
+              : "Your account is ready. Our team is now setting up your AI Receptionist — we'll email you as soon as it's connected, usually within 1 business day."}
+          </p>
+        </div>
+        <p className="text-xs" style={{ color: "var(--text-muted)" }}>Redirecting to sign in…</p>
+      </div>
+    );
+  }
+
+  return (
+    <form onSubmit={handleSubmit} className="flex flex-col gap-4">
+      <div>
+        <h2 className="text-base font-bold" style={{ color: "var(--text-primary)" }}>Create your login</h2>
+        <p className="text-xs mt-0.5" style={{ color: "var(--text-muted)" }}>
+          {contactEmail ? `You'll use ${contactEmail} to sign in.` : "Almost done — set a password for your dashboard."}
+        </p>
+      </div>
+
+      {paymentPending && (
+        <div
+          className="flex items-start gap-2.5 p-3 rounded-xl text-xs leading-relaxed"
+          style={{
+            background: "var(--warning-surface)",
+            color: "var(--warning-text)",
+            border: "1px solid rgba(217, 119, 6, 0.25)",
+          }}
+        >
+          <AlertTriangle size={15} className="flex-shrink-0 mt-0.5" aria-hidden="true" />
+          <div>
+            <p className="font-bold">Payment Not Completed</p>
+            <p className="mt-0.5">
+              Your card was not charged. Set your password now so you can access your dashboard. You can retry and activate your subscription directly inside your account.
+            </p>
+          </div>
+        </div>
+      )}
+
+      <div>
+        <label className="block text-xs font-semibold mb-1.5" style={{ color: "var(--text-secondary)" }}>Password</label>
+        <div className="relative">
+          <Lock size={15} className="absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" style={{ color: "var(--text-muted)" }} aria-hidden="true" />
+          <input
+            type="password"
+            required
+            minLength={8}
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+            placeholder="••••••••"
+            className="w-full pl-9 pr-3 py-2.5 rounded-xl text-sm outline-none transition-colors"
+            style={{ background: "var(--bg-sunken)", border: "1px solid var(--border-subtle)", color: "var(--text-primary)" }}
+          />
+        </div>
+        <p className="text-[11px] mt-1" style={{ color: "var(--text-muted)" }}>At least 8 characters.</p>
+      </div>
+
+      {error && (
+        <div className="flex items-start gap-2 px-3 py-2.5 rounded-xl text-xs" style={{ background: "var(--error-surface)", color: "var(--error-text)" }} role="alert">
+          <AlertCircle size={14} className="flex-shrink-0 mt-0.5" aria-hidden="true" />
+          <span>{error}</span>
+        </div>
+      )}
+
+      <button
+        type="submit"
+        disabled={submitting || password.length < 8}
+        className="flex items-center justify-center gap-1.5 px-5 py-2.5 rounded-xl text-sm font-semibold cursor-pointer transition-colors disabled:opacity-60 disabled:cursor-not-allowed"
+        style={{ background: "var(--teal)", color: "#fff" }}
+      >
+        {submitting && <Loader2 size={14} className="animate-spin" aria-hidden="true" />}
+        {submitting ? "Creating account…" : "Create Account"}
+      </button>
+    </form>
+  );
+}
+</file>
+
+<file path="src/components/onboarding/EmbeddedCheckout.tsx">
+"use client";
+
+import { useEffect, useRef, useState } from "react";
+import { Loader2 } from "lucide-react";
+
+interface EmbeddedCheckoutProps {
+  checkoutUrl: string;
+  onClosed: () => void;
+  onError?: (errorMessage: string) => void;
 }
 
-/**
- * Opens Dodo's hosted customer billing portal for an existing
- * subscriber — lets the clinic update their card or view invoices.
- * Surfaced as "Manage Billing" in ProfilePanel.tsx.
- *
- * VERIFIED against the installed `dodopayments` SDK's type
- * definitions: the method is nested under `.customers`, and the
- * customer ID is a positional argument, not a body field —
- * `client.customers.customerPortal.create(customerId, { return_url })`.
- */
-export async function createBillingPortalSession(
-  dodoCustomerId: string,
-  returnUrl: string
-): Promise<{ portalUrl: string }> {
-  const client = getClient();
-  const portal = await client.customers.customerPortal.create(dodoCustomerId, {
-    return_url: returnUrl,
-  });
-  return { portalUrl: portal.link };
+export default function EmbeddedCheckout({ checkoutUrl, onClosed, onError }: EmbeddedCheckoutProps) {
+  const containerRef = useRef<HTMLDivElement>(null);
+  const elementId = "dodo-checkout-inline";
+  const [sdkReady, setSdkReady] = useState(false);
+  const [sdkError, setSdkError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+
+    async function mount() {
+      try {
+        const { DodoPayments } = await import("dodopayments-checkout");
+
+        DodoPayments.Initialize({
+          mode: process.env.NEXT_PUBLIC_DODO_MODE === "live" ? "live" : "test",
+          displayType: "inline",
+          onEvent: (event) => {
+            if (event.event_type === "checkout.closed") {
+              onClosed();
+            }
+            if (event.event_type === "checkout.error") {
+              const msg = "Something went wrong loading payment. You can complete setup and pay later.";
+              setSdkError(msg);
+              onError?.(msg);
+            }
+          },
+        });
+
+        if (cancelled) return;
+
+        DodoPayments.Checkout.open({
+          checkoutUrl,
+          elementId,
+        });
+
+        setSdkReady(true);
+      } catch (err) {
+        console.error("Failed to load Dodo checkout SDK:", err);
+        if (!cancelled) {
+          const msg = "Could not load the payment form. You can proceed to create your account and pay later.";
+          setSdkError(msg);
+          onError?.(msg);
+        }
+      }
+    }
+
+    mount();
+    return () => {
+      cancelled = true;
+    };
+  }, [checkoutUrl, onClosed, onError]);
+
+  if (sdkError) {
+    return (
+      <div
+        className="rounded-xl p-4 text-xs leading-relaxed"
+        style={{ background: "var(--warning-surface)", color: "var(--warning-text)" }}
+        role="alert"
+      >
+        <p className="font-bold">Payment Form Notice</p>
+        <p className="mt-1">{sdkError}</p>
+      </div>
+    );
+  }
+
+  return (
+    <div className="relative w-full" style={{ minHeight: 420 }}>
+      {!sdkReady && (
+        <div className="absolute inset-0 flex flex-col items-center justify-center gap-2">
+          <Loader2 size={22} className="animate-spin" style={{ color: "var(--teal)" }} aria-hidden="true" />
+          <p className="text-xs font-medium" style={{ color: "var(--text-muted)" }}>Loading secure payment form…</p>
+        </div>
+      )}
+      <div id={elementId} ref={containerRef} className="w-full" style={{ minHeight: 420 }} />
+    </div>
+  );
 }
 </file>
 
@@ -4136,7 +3943,10 @@ export function createAdminClient() {
 !.yarn/plugins
 !.yarn/releases
 !.yarn/versions
+
 repomix-output.xml
+package-lock.json
+
 # testing
 /coverage
 
@@ -4166,9 +3976,6 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
-
-
-repomix-output.xml
 </file>
 
 <file path="src/app/admin/page.tsx">
@@ -4208,6 +4015,321 @@ export default async function AdminDashboardPage() {
       metrics={{ total: allClinics.length, active: activeClinics.length, needsSetup: needsSetup.length, mrr }}
     />
   );
+}
+</file>
+
+<file path="src/app/api/admin/legal/upload/route.ts">
+import { NextRequest, NextResponse } from "next/server";
+import { createAdminClient, createClient } from "@/lib/supabase/server";
+import mammoth from "mammoth";
+
+const MAX_UPLOAD_BYTES = 15 * 1024 * 1024; // 15MB limit
+
+/**
+ * Polyfill browser-native globals required by pdfjs-dist / pdf-parse v2 in
+ * serverless Node.js environments where @napi-rs/canvas is not installed.
+ * These stubs provide the coordinate matrix and path constructs needed for
+ * text content extraction without crashing during module evaluation.
+ */
+function ensurePdfGlobals() {
+  const g = globalThis as any;
+
+  if (typeof g.DOMMatrix === "undefined") {
+    g.DOMMatrix = class DOMMatrix {
+      m11 = 1; m12 = 0; m13 = 0; m14 = 0;
+      m21 = 0; m22 = 1; m23 = 0; m24 = 0;
+      m31 = 0; m32 = 0; m33 = 1; m34 = 0;
+      m41 = 0; m42 = 0; m43 = 0; m44 = 1;
+      a = 1; b = 0; c = 0; d = 1; e = 0; f = 0;
+      is2D = true;
+      isIdentity = true;
+
+      inverse() { return new g.DOMMatrix(); }
+      multiply() { return new g.DOMMatrix(); }
+      translate() { return new g.DOMMatrix(); }
+      scale() { return new g.DOMMatrix(); }
+      rotate() { return new g.DOMMatrix(); }
+      transformPoint(point: any) { return point || { x: 0, y: 0, z: 0, w: 1 }; }
+    };
+  }
+
+  if (typeof g.Path2D === "undefined") {
+    g.Path2D = class Path2D {
+      addPath() {}
+      closePath() {}
+      moveTo() {}
+      lineTo() {}
+      bezierCurveTo() {}
+      quadraticCurveTo() {}
+      arc() {}
+      arcTo() {}
+      ellipse() {}
+      rect() {}
+    };
+  }
+
+  if (typeof g.ImageData === "undefined") {
+    g.ImageData = class ImageData {
+      width: number;
+      height: number;
+      data: Uint8ClampedArray;
+      colorSpace: string = "srgb";
+
+      constructor(wOrData: any, hOrW?: any, h?: any) {
+        if (typeof wOrData === "number") {
+          this.width = wOrData;
+          this.height = hOrW || 0;
+          this.data = new Uint8ClampedArray(this.width * this.height * 4);
+        } else {
+          this.data = wOrData;
+          this.width = hOrW;
+          this.height = h || (wOrData.length / (4 * hOrW));
+        }
+      }
+    };
+  }
+}
+
+/**
+ * Converts mammoth's DOCX->HTML output into the markdown subset that
+ * DocumentSigner.tsx understands.
+ */
+function docxHtmlToMarkdown(html: string): string {
+  return html
+    .replace(/<h1[^>]*>(.*?)<\/h1>/gi, "\n# $1\n")
+    .replace(/<h2[^>]*>(.*?)<\/h2>/gi, "\n## $1\n")
+    .replace(/<h3[^>]*>(.*?)<\/h3>/gi, "\n### $1\n")
+    .replace(/<li[^>]*>(.*?)<\/li>/gi, "- $1\n")
+    .replace(/<\/?(ul|ol)[^>]*>/gi, "\n")
+    .replace(/<hr\s*\/?>/gi, "\n---\n")
+    .replace(/<strong[^>]*>(.*?)<\/strong>/gi, "**$1**")
+    .replace(/<b[^>]*>(.*?)<\/b>/gi, "**$1**")
+    .replace(/<em[^>]*>(.*?)<\/em>/gi, "*$1*")
+    .replace(/<i[^>]*>(.*?)<\/i>/gi, "*$1*")
+    .replace(/<p[^>]*>(.*?)<\/p>/gi, "$1\n\n")
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<[^>]+>/g, "")
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&nbsp;/g, " ")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+/**
+ * Normalizes extracted PDF text into clean paragraph-separated markdown.
+ */
+function pdfTextToMarkdown(title: string, rawText: string): string {
+  const cleaned = rawText
+    .split("\n")
+    .filter((line) => !/^--\s*\d+\s*of\s*\d+\s*--$/.test(line.trim()))
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+
+  if (!cleaned) return "";
+  return `# ${title}\n\n${cleaned}`;
+}
+
+export async function POST(req: NextRequest) {
+  try {
+    const adminSupabase = createAdminClient();
+
+    // Verify caller is an authenticated administrator (supports Bearer header and session cookie)
+    let callerUser: any = null;
+    const authHeader = req.headers.get("authorization");
+    const token = authHeader?.replace("Bearer ", "").trim();
+
+    if (token) {
+      const { data: { user } } = await adminSupabase.auth.getUser(token);
+      callerUser = user;
+    }
+
+    if (!callerUser) {
+      const cookieSupabase = await createClient();
+      const { data: { user } } = await cookieSupabase.auth.getUser();
+      callerUser = user;
+    }
+
+    if (!callerUser) {
+      return NextResponse.json({ error: "Unauthorized: Invalid or missing session." }, { status: 401 });
+    }
+
+    const { data: profile } = await adminSupabase
+      .from("profiles")
+      .select("role")
+      .eq("id", callerUser.id)
+      .maybeSingle();
+
+    if (profile?.role !== "admin") {
+      return NextResponse.json({ error: "Forbidden: Admin access required." }, { status: 403 });
+    }
+
+    const formData = await req.formData().catch(() => null);
+    if (!formData) {
+      return NextResponse.json({ error: "Invalid form data payload." }, { status: 400 });
+    }
+
+    const file = formData.get("file") as File | null;
+    const documentType = formData.get("documentType") as string;
+    const title = formData.get("title") as string;
+    const version = (formData.get("version") as string) || "v1.0.0";
+    const manualMarkdown = formData.get("manualMarkdown") as string | null;
+
+    if (!documentType || !title) {
+      return NextResponse.json({ error: "Missing documentType or title." }, { status: 400 });
+    }
+
+    if (file && file.size > MAX_UPLOAD_BYTES) {
+      return NextResponse.json(
+        { error: `File too large — maximum limit is ${MAX_UPLOAD_BYTES / (1024 * 1024)}MB.` },
+        { status: 413 }
+      );
+    }
+
+    let markdownContent = manualMarkdown || "";
+    let fileUrl: string | null = null;
+    let fileType: string | null = null;
+
+    if (file) {
+      fileType = file.name.split(".").pop()?.toLowerCase() || null;
+      const arrayBuffer = await file.arrayBuffer();
+      const buffer = Buffer.from(arrayBuffer);
+
+      if (fileType === "txt" || fileType === "md") {
+        markdownContent = buffer.toString("utf-8");
+      } else if (fileType === "docx") {
+        try {
+          const { value: html, messages } = await mammoth.convertToHtml({ buffer });
+          if (messages.some((m) => m.type === "error")) {
+            console.warn(`DOCX conversion warning for "${file.name}":`, messages);
+          }
+          markdownContent = docxHtmlToMarkdown(html);
+        } catch (docxErr) {
+          console.error(`DOCX extraction failed for "${file.name}":`, docxErr);
+          return NextResponse.json(
+            { error: "Could not parse this .docx file. It may be corrupted or password-protected." },
+            { status: 422 }
+          );
+        }
+
+        if (!markdownContent.trim()) {
+          return NextResponse.json(
+            { error: "No readable text content found in this .docx file." },
+            { status: 422 }
+          );
+        }
+      } else if (fileType === "pdf") {
+        // Apply globals first to ensure Node.js can safely evaluate the PDF.js legacy engine
+        ensurePdfGlobals();
+
+        let parserInstance: any = null;
+        try {
+          let CanvasFactory: any = undefined;
+          try {
+            const workerModule = await import("pdf-parse/worker");
+            CanvasFactory = workerModule.CanvasFactory;
+          } catch {
+            // Worker is optional when globals are directly shimmed on globalThis
+          }
+
+          const { PDFParse } = await import("pdf-parse");
+          const parseConfig = CanvasFactory
+            ? { data: new Uint8Array(buffer), CanvasFactory }
+            : { data: new Uint8Array(buffer) };
+
+          parserInstance = new PDFParse(parseConfig);
+          const result = await parserInstance.getText();
+          markdownContent = pdfTextToMarkdown(title, result?.text || "");
+        } catch (pdfErr: any) {
+          console.error(`PDF extraction failed for "${file.name}":`, pdfErr);
+          return NextResponse.json(
+            {
+              error:
+                pdfErr?.message ||
+                "Could not extract text from this PDF. It may be a scanned image without an OCR layer or encrypted.",
+            },
+            { status: 422 }
+          );
+        } finally {
+          if (parserInstance && typeof parserInstance.destroy === "function") {
+            try {
+              await parserInstance.destroy();
+            } catch {
+              // Non-fatal cleanup
+            }
+          }
+        }
+
+        if (!markdownContent.trim()) {
+          return NextResponse.json(
+            {
+              error:
+                "No extractable text found in this PDF (it may be a rasterized image). Please use the Markdown editor below.",
+            },
+            { status: 422 }
+          );
+        }
+      }
+
+      // Upload the raw document binary to Supabase Storage if the bucket exists
+      try {
+        const fileName = `${documentType}-${Date.now()}.${fileType}`;
+        const { data: storageData, error: storageErr } = await adminSupabase.storage
+          .from("agreements-vault")
+          .upload(fileName, buffer, {
+            contentType: file.type || "application/octet-stream",
+            upsert: true,
+          });
+
+        if (!storageErr && storageData) {
+          fileUrl = storageData.path;
+        }
+      } catch (storageEx) {
+        console.warn("Storage upload notice (falling back to database record only):", storageEx);
+      }
+    }
+
+    if (!markdownContent.trim()) {
+      return NextResponse.json(
+        { error: "No content provided. Please upload a valid document or paste Markdown clauses." },
+        { status: 400 }
+      );
+    }
+
+    // Upsert into legal_documents table
+    const { data: updatedDoc, error: dbError } = await adminSupabase
+      .from("legal_documents")
+      .upsert(
+        {
+          type: documentType,
+          title,
+          version,
+          content_markdown: markdownContent,
+          file_url: fileUrl,
+          file_type: fileType,
+          is_active: true,
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: "type" }
+      )
+      .select("*")
+      .single();
+
+    if (dbError) {
+      console.error("Database update error:", dbError);
+      return NextResponse.json({ error: dbError.message }, { status: 500 });
+    }
+
+    return NextResponse.json({ success: true, document: updatedDoc });
+  } catch (err: any) {
+    console.error("Legal document upload exception:", err);
+    return NextResponse.json(
+      { error: err?.message || "Internal server error occurred while processing document." },
+      { status: 500 }
+    );
+  }
 }
 </file>
 
@@ -4288,225 +4410,6 @@ export async function POST(req: NextRequest) {
     console.error("Dodo checkout creation failed:", err);
     return NextResponse.json({ error: "Could not create checkout session" }, { status: 500 });
   }
-}
-</file>
-
-<file path="src/app/api/dashboard/summary/route.ts">
-import { NextRequest, NextResponse } from "next/server";
-import { createClient } from "@/lib/supabase/server";
-import { callRecordStore } from "@/lib/retell/store";
-import type { CallRecord } from "@/lib/retell/types";
-
-function toMeeting(record: CallRecord, idx: number) {
-  return {
-    id: idx + 1,
-    name: record.patientName,
-    type: record.serviceType,
-    time: record.bookingTime
-      ? new Date(record.bookingTime).toLocaleString("en-US", {
-          weekday: "short",
-          hour: "numeric",
-          minute: "2-digit",
-        })
-      : new Date(record.startedAt).toLocaleString("en-US", {
-          weekday: "short",
-          hour: "numeric",
-          minute: "2-digit",
-        }),
-    status: record.status,
-    transcriptPreview: record.transcriptPreview,
-    bookedAt: record.outcome === "booked" ? "recently" : undefined,
-  };
-}
-
-export async function GET(req: NextRequest) {
-  const supabase = await createClient();
-  const { data: { user } } = await supabase.auth.getUser();
-
-  if (!user) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-  }
-
-  const clinicId = req.nextUrl.searchParams.get("clinicId");
-  if (!clinicId) {
-    return NextResponse.json({ error: "Missing clinicId" }, { status: 400 });
-  }
-
-  // Authorization Check: Verify caller is Admin OR owns the requested clinic
-  const { data: profile } = await supabase
-    .from("profiles")
-    .select("role, clinic_id")
-    .eq("id", user.id)
-    .single();
-
-  const isAdmin = profile?.role === "admin";
-  const isOwnClinic = profile?.clinic_id === clinicId;
-
-  if (!isAdmin && !isOwnClinic) {
-    return NextResponse.json({ error: "Forbidden: You cannot access another clinic's call records." }, { status: 403 });
-  }
-
-  // FIX: previously queried getByStatus(clinicId, "Scheduled", 5) —
-  // but lib/retell/mapper.ts's resolveStatus() never actually
-  // produces "Scheduled" (only "Completed", "Confirmed", or
-  // "Escalated"), so this always returned an empty array regardless
-  // of how many real upcoming bookings existed. getUpcomingBookings
-  // instead looks at real future booking_time values.
-  const [recent, confirmed, upcoming] = await Promise.all([
-    callRecordStore.getByStatus(clinicId, "Completed", 5),
-    callRecordStore.getByStatus(clinicId, "Confirmed", 5),
-    callRecordStore.getUpcomingBookings(clinicId, 5),
-  ]);
-
-  return NextResponse.json({
-    recentCalls: recent.map(toMeeting),
-    recentlyBooked: confirmed.map(toMeeting),
-    upcomingBookings: upcoming.map(toMeeting),
-  });
-}
-</file>
-
-<file path="src/app/api/webhooks/dodo/route.ts">
-/**
- * POST /api/webhooks/dodo
- * ───────────────────────────────────────────────────────────────
- * Receives Dodo Payments subscription lifecycle events, keeps
- * `clinics.subscription_status` in sync, and — the key piece that
- * makes onboarding "minimal backend setup for the admin" — triggers
- * automated AI Receptionist Agent provisioning the moment a clinic's
- * subscription becomes active.
- *
- * VERIFIED event names + payload shape (checked directly against
- * the installed `dodopayments` package's .d.ts files, not just
- * documentation):
- *   type: 'payment.succeeded' | 'payment.failed' | 'payment.processing'
- *       | 'payment.cancelled' | 'subscription.active' | 'subscription.renewed'
- *       | 'subscription.on_hold' | 'subscription.paused' | 'subscription.cancelled'
- *       | 'subscription.failed' | 'subscription.expired' | ...
- *   data: { subscription_id, customer: { customer_id, email, ... },
- *            product_id, metadata: {...}, status, ... }
- *
- * There is no single "past_due" event — `subscription.on_hold` and
- * `dunning.started` are the closest analogs (payment failed, Dodo is
- * retrying before cancellation) and both map to our 'past_due' status.
- *
- * SECURITY: verified via the Standard Webhooks spec (see
- * lib/dodo/verify-signature.ts) before any processing — invalid
- * signatures are rejected with 401 and never reach the database or
- * trigger provisioning.
- */
-import { NextRequest, NextResponse, after } from "next/server";
-import { verifyDodoWebhook } from "@/lib/dodo/verify-signature";
-import { createAdminClient } from "@/lib/supabase/server";
-import { provisionAiReceptionistAgent } from "@/lib/retell/provision";
-import type { SubscriptionStatus } from "@/types/database";
-
-interface DodoEventData {
-  subscription_id?: string;
-  customer?: { customer_id?: string };
-  product_id?: string;
-  metadata?: { clinic_id?: string };
-}
-
-interface DodoWebhookPayload {
-  type: string;
-  data: DodoEventData;
-}
-
-function mapDodoStatus(eventType: string): SubscriptionStatus | null {
-  if (eventType === "subscription.active" || eventType === "subscription.renewed") return "active";
-  if (eventType === "subscription.on_hold" || eventType === "dunning.started") return "past_due";
-  if (
-    eventType === "subscription.cancelled" ||
-    eventType === "subscription.expired" ||
-    eventType === "subscription.failed"
-  )
-    return "canceled";
-  return null;
-}
-
-export async function POST(req: NextRequest) {
-  const rawBody = await req.text();
-
-  // verifyDodoWebhook both checks the signature AND returns the
-  // already-JSON-parsed payload (the standardwebhooks lib does both
-  // in one step) — no separate JSON.parse needed.
-  const payload = verifyDodoWebhook(rawBody, req.headers) as unknown as DodoWebhookPayload | null;
-
-  if (!payload) {
-    return NextResponse.json({ error: "Invalid signature" }, { status: 401 });
-  }
-
-  const clinicId = payload.data?.metadata?.clinic_id;
-  if (!clinicId) {
-    // Can't route this event to a clinic — acknowledge so Dodo
-    // doesn't retry, but log for investigation. This shouldn't
-    // happen in practice since every checkout session this app
-    // creates sets metadata.clinic_id (see lib/dodo/client.ts).
-    console.warn("Dodo webhook missing clinic_id metadata:", payload.type);
-    return NextResponse.json({ received: true });
-  }
-
-  const status = mapDodoStatus(payload.type);
-  if (!status) {
-    // Unrecognized/irrelevant event type for our purposes — ack, no-op.
-    return NextResponse.json({ received: true });
-  }
-
-  const supabase = createAdminClient();
-  const { data: clinic, error } = await supabase
-    .from("clinics")
-    .update({
-      subscription_status: status,
-      dodo_customer_id: payload.data.customer?.customer_id,
-      dodo_subscription_id: payload.data.subscription_id,
-      dodo_product_id: payload.data.product_id,
-    })
-    .eq("id", clinicId)
-    .select("*")
-    .single();
-
-  if (error || !clinic) {
-    console.error("Failed to update clinic subscription status:", error);
-    return NextResponse.json({ error: "Database update failed" }, { status: 500 });
-  }
-
-  // The key automation: the instant a clinic's subscription goes
-  // active for the FIRST time (agent not yet provisioned), kick off
-  // agent creation. Guarded by agent_provisioning_status so renewal
-  // events (which also map to "active") don't re-provision a
-  // already-working agent.
-  //
-  // FIX: this previously did `await provisionAiReceptionistAgent(clinic)`
-  // directly in the request path — Retell provisioning is 3
-  // sequential API calls that can take several seconds, and the
-  // comment here used to (correctly) flag the timeout risk but keep
-  // the synchronous await anyway "to be safe," which was backwards:
-  // it made Dodo's webhook wait through the exact slow operation it
-  // was trying to protect against, with no actual queue in place.
-  // `after()` (stable since Next.js 15, supported in Route Handlers)
-  // returns the response to Dodo immediately while the platform
-  // keeps this function alive in the background until the callback
-  // finishes — solving the timeout risk with zero new infrastructure.
-  if (status === "active" && clinic.agent_provisioning_status === "pending") {
-    after(async () => {
-      const result = await provisionAiReceptionistAgent(clinic);
-      if (!result.success) {
-        // Don't fail the webhook over this — billing succeeded, that
-        // part of the flow is done. The clinic is now in
-        // agent_provisioning_status = 'failed', visible to the admin
-        // in /admin/clients/[id] with a Retry button (manual
-        // fallback, not the default path).
-        console.error(`Auto-provisioning failed for clinic ${clinicId}:`, result.error);
-      }
-    });
-  }
-
-  return NextResponse.json({ received: true });
-}
-
-export async function GET() {
-  return NextResponse.json({ error: "Method not allowed" }, { status: 405 });
 }
 </file>
 
@@ -4977,233 +4880,124 @@ export default function ListModal({ isOpen, onClose, title, subtitle, meetings, 
 }
 </file>
 
-<file path="src/lib/auth/admin.ts">
+<file path="src/lib/dodo/client.ts">
 /**
- * Admin Verification — Server Only
+ * Dodo Payments — API Client
  * ───────────────────────────────────────────────────────────────
- * SERVER-ONLY. This file calls `createAdminClient()` (service-role
- * Supabase client, defined in lib/supabase/server.ts), which
- * imports "next/headers". It must NEVER be imported — even
- * transitively — from a "use client" file. Doing so previously
- * broke the production build entirely and caused runtime 500s /
- * stale-build 404s (see lib/auth/admin-client.ts for the full
- * incident writeup and the fix).
+ * Uses the real `dodopayments` server SDK (already in package.json).
+ * Replaces an earlier draft that hand-rolled fetch() calls against
+ * guessed endpoint shapes.
  *
- * Safe import sites: Server Components, Route Handlers, Server
- * Actions, and proxy.ts (Next.js 16's middleware equivalent, which
- * runs on the Node.js runtime and can safely use this).
+ * Verified API surface (Dodo's Checkout Sessions API, the modern
+ * replacement for the deprecated Subscriptions/Payments-with-
+ * payment_link flow) — confirmed directly against the installed
+ * `dodopayments` package's .d.ts files, not just documentation:
  *
- * For the browser-safe email-whitelist check alone (e.g. from
- * LoginForm.tsx, a Client Component), import
- * `isWhitelistedAdminEmail` from "@/lib/auth/admin-client" directly
- * — do not import it from this file.
+ *   client.checkoutSessions.create({
+ *     product_cart: [{ product_id, quantity }],
+ *     customer: { email, name },
+ *     return_url,
+ *     metadata: {...},
+ *   })
+ *   → { session_id, checkout_url, client_secret, payment_id, publishable_key }
+ *
+ * `checkout_url` is what the browser is sent to (or what the
+ * frontend embed SDK, `dodopayments-checkout`, opens inline/as an
+ * overlay — see the onboarding wizard's payment step).
  */
-import { User } from "@supabase/supabase-js";
-import { createAdminClient } from "@/lib/supabase/server";
-import { isWhitelistedAdminEmail } from "@/lib/auth/admin-client";
-
-// Re-exported for convenience / backwards compatibility for any
-// existing server-side import sites — still safe here since this
-// whole file is already server-only.
-export { HARDCODED_ADMIN_EMAILS, isWhitelistedAdminEmail } from "@/lib/auth/admin-client";
-
-/**
- * Single source of truth for verifying admin status across Next.js Server Components,
- * Route Handlers, Server Actions, and Proxy/Middleware.
- *
- * Checks:
- * 1. Hardcoded / domain whitelist / env vars
- * 2. Secure Auth Token app_metadata (set by Supabase Admin API)
- * 3. Database public.profiles role column via Service Role (bypassing RLS)
- */
-export async function verifyAdminStatus(user: User | null): Promise<boolean> {
-  if (!user) return false;
-
-  const email = user.email?.toLowerCase().trim();
-
-  // 1. Email whitelist check
-  const isEmailAdmin = isWhitelistedAdminEmail(email);
-
-  // 2. Token app_metadata / user_metadata check (app_metadata is server-only and tamper-proof)
-  const isTokenAdmin =
-    user.app_metadata?.role === "admin" ||
-    user.user_metadata?.role === "admin";
-
-  if (isEmailAdmin || isTokenAdmin) {
-    // AUTO-HEAL: Ensure database public.profiles row reflects role = 'admin'
-    try {
-      const adminSupabase = createAdminClient();
-      await adminSupabase.from("profiles").upsert(
-        {
-          id: user.id,
-          role: "admin",
-          full_name: user.user_metadata?.full_name || user.user_metadata?.name || "Administrator",
-        },
-        { onConflict: "id" }
-      );
-    } catch (autoHealErr) {
-      console.warn("[Admin Auth] Profile auto-healing notice (non-fatal):", autoHealErr);
-    }
-    return true;
-  }
-
-  // 3. Database Check using Service Role
-  try {
-    const adminSupabase = createAdminClient();
-    const { data: profile, error } = await adminSupabase
-      .from("profiles")
-      .select("role")
-      .eq("id", user.id)
-      .single();
-
-    if (!error && profile?.role === "admin") {
-      return true;
-    }
-  } catch (dbErr) {
-    console.warn("[Admin Auth] Database role lookup failed:", dbErr);
-  }
-
-  return false;
-}
-</file>
-
-<file path="src/lib/retell/provision.ts">
-import Retell from "retell-sdk";
-import { createAdminClient } from "@/lib/supabase/server";
-import type { Database } from "@/types/database";
-
-type Clinic = Database["public"]["Tables"]["clinics"]["Row"];
+import DodoPayments from "dodopayments";
 
 function getClient() {
-  return new Retell({ apiKey: process.env.RETELL_API_KEY! });
+  const apiKey = process.env.DODO_API_KEY;
+  if (!apiKey) {
+    throw new Error("Missing DODO_API_KEY environment variable.");
+  }
+
+  // Detect environment setting: must be explicitly 'live_mode' to charge real cards
+  const isLive = process.env.DODO_ENVIRONMENT === "live_mode";
+  const environment = isLive ? "live_mode" : "test_mode";
+
+  // Defensive validation: warn if a live key appears to be used in test mode or vice-versa
+  if (isLive && apiKey.startsWith("test_")) {
+    console.warn("⚠️ Warning: DODO_ENVIRONMENT is 'live_mode' but DODO_API_KEY starts with 'test_'.");
+  }
+	
+  return new DodoPayments({
+    bearerToken: process.env.DODO_API_KEY!,
+    environment: process.env.DODO_ENVIRONMENT === "live_mode" ? "live_mode" : "test_mode",
+  });
 }
 
-const DEFAULT_VOICE_ID = "11labs-Cimo";
-
-function buildSystemPrompt(clinic: Clinic): string {
-  const crmLine =
-    clinic.crm_provider === "none"
-      ? "This clinic does not yet use scheduling software — take a message and confirm a callback time instead of attempting to book directly."
-      : `This clinic uses ${clinic.crm_other_name || clinic.crm_provider} for scheduling. Booking tools will be attached separately by the agency.`;
-
-  return `You are ${clinic.receptionist_name}, the AI phone receptionist for ${clinic.name}.
-
-Your job is to answer inbound calls professionally and warmly: "Thank you for calling ${clinic.name}, this is ${clinic.receptionist_name}, how can I help you today?"
-
-${crmLine}
-
-If a caller describes a medical emergency, use the transfer_to_staff tool immediately.
-Keep responses concise and natural for a phone conversation. Confirm appointment times and names before ending the call.`;
+export interface CreateCheckoutParams {
+  clinicId: string;
+  clinicName: string;
+  contactEmail: string;
+  /** Dodo product ID for the selected plan tier — see lib/plans.ts. */
+  productId: string;
+  returnUrl: string;
 }
 
-export interface ProvisionResult {
-  success: boolean;
-  agentId?: string;
-  phoneNumber?: string;
-  llmId?: string;
-  error?: string;
+export interface DodoCheckoutSession {
+  sessionId: string;
+  checkoutUrl: string;
 }
 
-export async function provisionAiReceptionistAgent(
-  clinic: Clinic
-): Promise<ProvisionResult> {
-  const supabase = createAdminClient();
+/**
+ * Creates a Dodo Payments checkout session for a clinic's monthly
+ * subscription. `metadata.clinic_id` round-trips through every
+ * webhook event Dodo fires for this session, so
+ * api/webhooks/dodo/route.ts can map the event back to the right
+ * clinic row without guessing from email/name.
+ */
+export async function createCheckoutSession(
+  params: CreateCheckoutParams
+): Promise<DodoCheckoutSession> {
   const client = getClient();
 
-  await supabase
-    .from("clinics")
-    .update({ agent_provisioning_status: "provisioning", agent_provisioning_error: null })
-    .eq("id", clinic.id);
+  const session = await client.checkoutSessions.create({
+    product_cart: [{ product_id: params.productId, quantity: 1 }],
+    customer: {
+      email: params.contactEmail,
+      name: params.clinicName,
+    },
+    metadata: { clinic_id: params.clinicId },
+    return_url: params.returnUrl,
+  });
 
-  let createdLlmId: string | null = null;
-  let createdAgentId: string | null = null;
-
-  try {
-    const escalationNumber = clinic.escalation_phone_number || clinic.phone_number;
-
-    // 1. Create LLM Response Engine
-    // `clinic_id` in default_dynamic_variables is what lets
-    // lib/retell/mapper.ts attribute every inbound call back to this
-    // clinic (see mapper.ts's resolveClinicId doc comment for what
-    // happens — and used to happen — when this is missing).
-    const llm = await client.llm.create({
-      model: "gpt-4.1",
-      general_prompt: buildSystemPrompt(clinic),
-      general_tools: [
-        {
-          type: "transfer_call",
-          name: "transfer_to_staff",
-          description: "Use when caller has an urgent medical concern or asks for a human.",
-          transfer_destination: {
-            type: "predefined",
-            number: escalationNumber,
-          },
-          transfer_option: { type: "warm_transfer" },
-        },
-      ],
-      default_dynamic_variables: {
-        clinic_id: clinic.id,
-        clinic_name: clinic.name,
-        receptionist_name: clinic.receptionist_name,
-      },
-    });
-    createdLlmId = llm.llm_id;
-
-    // 2. Create Retell Agent
-    const agent = await client.agent.create({
-      agent_name: `${clinic.name} — ${clinic.receptionist_name}`,
-      voice_id: DEFAULT_VOICE_ID,
-      response_engine: { type: "retell-llm", llm_id: llm.llm_id },
-    });
-    createdAgentId = agent.agent_id;
-
-    // 3. Purchase Shadow Phone Number & Bind
-    const areaCodeMatch = clinic.phone_number.match(/^\+?1?(\d{3})/);
-    const areaCode = areaCodeMatch ? parseInt(areaCodeMatch[1], 10) : undefined;
-
-    const phoneNumber = await client.phoneNumber.create({
-      area_code: areaCode,
-      nickname: `${clinic.name} (Pyrexx shadow number)`,
-      inbound_agents: [{ agent_id: agent.agent_id, weight: 1 }],
-    });
-
-    // 4. Update Database
-    await supabase
-      .from("clinics")
-      .update({
-        agent_id: agent.agent_id,
-        agent_phone_number: phoneNumber.phone_number,
-        agent_provisioning_status: "provisioned",
-        agent_provisioning_error: null,
-      })
-      .eq("id", clinic.id);
-
-    return {
-      success: true,
-      agentId: agent.agent_id,
-      phoneNumber: phoneNumber.phone_number,
-      llmId: llm.llm_id,
-    };
-  } catch (err) {
-    const message = err instanceof Error ? err.message : "Unknown provisioning error";
-    console.error(`Agent provisioning failed for clinic ${clinic.id}:`, message);
-
-    // Rollback Cleanup: Delete orphaned agent/LLM if step 3 failed
-    if (createdAgentId) {
-      try {
-        await client.agent.delete(createdAgentId);
-      } catch (e) {
-        console.warn("Rollback cleanup failed for agent:", createdAgentId);
-      }
-    }
-
-    await supabase
-      .from("clinics")
-      .update({ agent_provisioning_status: "failed", agent_provisioning_error: message })
-      .eq("id", clinic.id);
-
-    return { success: false, error: message };
+  // The SDK types `checkout_url` as `string | null | undefined` —
+  // it's only ever absent/null when `confirm: true` was passed
+  // (synchronous payment confirmation, which this app doesn't use).
+  // Fail loudly here rather than silently return an unusable session,
+  // since the call sites can't redirect anywhere useful without it.
+  if (!session.checkout_url) {
+    throw new Error("Dodo checkout session created but no checkout_url was returned");
   }
+
+  return {
+    sessionId: session.session_id,
+    checkoutUrl: session.checkout_url,
+  };
+}
+
+/**
+ * Opens Dodo's hosted customer billing portal for an existing
+ * subscriber — lets the clinic update their card or view invoices.
+ * Surfaced as "Manage Billing" in ProfilePanel.tsx.
+ *
+ * VERIFIED against the installed `dodopayments` SDK's type
+ * definitions: the method is nested under `.customers`, and the
+ * customer ID is a positional argument, not a body field —
+ * `client.customers.customerPortal.create(customerId, { return_url })`.
+ */
+export async function createBillingPortalSession(
+  dodoCustomerId: string,
+  returnUrl: string
+): Promise<{ portalUrl: string }> {
+  const client = getClient();
+  const portal = await client.customers.customerPortal.create(dodoCustomerId, {
+    return_url: returnUrl,
+  });
+  return { portalUrl: portal.link };
 }
 </file>
 
@@ -5528,6 +5322,178 @@ export default async function AdminLayout({ children }: { children: React.ReactN
       <main className="px-4 md:px-8 py-6 max-w-6xl mx-auto">{children}</main>
     </div>
   );
+}
+</file>
+
+<file path="src/app/api/dashboard/summary/route.ts">
+import { NextRequest, NextResponse } from "next/server";
+import { createClient } from "@/lib/supabase/server";
+import { callRecordStore } from "@/lib/retell/store";
+import type { CallRecord } from "@/lib/retell/types";
+import type { Meeting } from "@/components/MeetingModal";
+
+function toMeeting(record: CallRecord): Meeting {
+  return {
+    id: record.id, // Preserves canonical call_id for deterministic realtime upserts
+    name: record.patientName,
+    type: record.serviceType,
+    time: record.bookingTime
+      ? new Date(record.bookingTime).toLocaleString("en-US", {
+          weekday: "short",
+          hour: "numeric",
+          minute: "2-digit",
+        })
+      : new Date(record.startedAt).toLocaleString("en-US", {
+          weekday: "short",
+          hour: "numeric",
+          minute: "2-digit",
+        }),
+    status: record.status,
+    transcriptPreview: record.transcriptPreview,
+    bookedAt: record.outcome === "booked" ? "recently" : undefined,
+  };
+}
+
+export async function GET(req: NextRequest) {
+  const supabase = await createClient();
+  const { data: { user } } = await supabase.auth.getUser();
+
+  if (!user) {
+    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  }
+
+  const clinicId = req.nextUrl.searchParams.get("clinicId");
+  if (!clinicId) {
+    return NextResponse.json({ error: "Missing clinicId" }, { status: 400 });
+  }
+
+  // Authorization Check: Verify caller is an Admin or owner/staff of the requested clinic
+  const { data: profile } = await supabase
+    .from("profiles")
+    .select("role, clinic_id")
+    .eq("id", user.id)
+    .single();
+
+  const isAdmin = profile?.role === "admin";
+  const isOwnClinic = profile?.clinic_id === clinicId;
+
+  if (!isAdmin && !isOwnClinic) {
+    return NextResponse.json(
+      { error: "Forbidden: You cannot access another clinic's call records." },
+      { status: 403 }
+    );
+  }
+
+  const [recent, confirmed, upcoming] = await Promise.all([
+    callRecordStore.getByStatus(clinicId, "Completed", 5),
+    callRecordStore.getByStatus(clinicId, "Confirmed", 5),
+    callRecordStore.getUpcomingBookings(clinicId, 5),
+  ]);
+
+  return NextResponse.json({
+    recentCalls: recent.map(toMeeting),
+    recentlyBooked: confirmed.map(toMeeting),
+    upcomingBookings: upcoming.map(toMeeting),
+  });
+}
+</file>
+
+<file path="src/app/api/webhooks/dodo/route.ts">
+// src/app/api/webhooks/dodo/route.ts
+import { NextRequest, NextResponse, after } from "next/server";
+import { verifyDodoWebhook } from "@/lib/dodo/verify-signature";
+import { createAdminClient } from "@/lib/supabase/server";
+import { provisionAiReceptionistAgent } from "@/lib/retell/provision";
+import type { SubscriptionStatus } from "@/types/database";
+
+interface DodoEventData {
+  subscription_id?: string;
+  customer?: { customer_id?: string };
+  product_id?: string;
+  metadata?: { clinic_id?: string };
+}
+
+interface DodoWebhookPayload {
+  type: string;
+  data: DodoEventData;
+}
+
+function mapDodoStatus(eventType: string): SubscriptionStatus | null {
+  if (eventType === "subscription.active" || eventType === "subscription.renewed") return "active";
+  if (eventType === "subscription.on_hold" || eventType === "dunning.started") return "past_due";
+  if (
+    eventType === "subscription.cancelled" ||
+    eventType === "subscription.expired" ||
+    eventType === "subscription.failed"
+  ) {
+    return "canceled";
+  }
+  return null;
+}
+
+export async function POST(req: NextRequest) {
+  const rawBody = await req.text();
+  const payload = verifyDodoWebhook(rawBody, req.headers) as unknown as DodoWebhookPayload | null;
+
+  if (!payload) {
+    return NextResponse.json({ error: "Invalid signature" }, { status: 401 });
+  }
+
+  const clinicId = payload.data?.metadata?.clinic_id;
+  if (!clinicId) {
+    console.warn("[Dodo Webhook] Missing clinic_id metadata:", payload.type);
+    return NextResponse.json({ received: true });
+  }
+
+  const status = mapDodoStatus(payload.type);
+  if (!status) {
+    return NextResponse.json({ received: true });
+  }
+
+  const supabase = createAdminClient();
+
+  // 1. Update billing details
+  const { data: clinic, error } = await supabase
+    .from("clinics")
+    .update({
+      subscription_status: status,
+      dodo_customer_id: payload.data.customer?.customer_id,
+      dodo_subscription_id: payload.data.subscription_id,
+      dodo_product_id: payload.data.product_id,
+      updated_at: new Date().toISOString(),
+    })
+    .eq("id", clinicId)
+    .select("*")
+    .single();
+
+  if (error || !clinic) {
+    console.error("[Dodo Webhook] DB update failed:", error);
+    return NextResponse.json({ error: "Database update failed" }, { status: 500 });
+  }
+
+  // 2. ATOMIC CAS PROVISIONING LOCK:
+  // Conditionally transition from 'pending' -> 'provisioning' atomically.
+  // If concurrent webhooks arrive, only the transaction that acquires the lock gets 1 row back.
+  if (status === "active") {
+    const { data: lockedClinic } = await supabase
+      .from("clinics")
+      .update({ agent_provisioning_status: "provisioning", agent_provisioning_error: null })
+      .eq("id", clinicId)
+      .eq("agent_provisioning_status", "pending")
+      .select("*")
+      .maybeSingle();
+
+    if (lockedClinic) {
+      after(async () => {
+        const result = await provisionAiReceptionistAgent(lockedClinic);
+        if (!result.success) {
+          console.error(`[Auto-Provisioning] Failed for clinic ${clinicId}:`, result.error);
+        }
+      });
+    }
+  }
+
+  return NextResponse.json({ received: true });
 }
 </file>
 
@@ -6067,418 +6033,186 @@ export default function DocumentSigner({
 }
 </file>
 
-<file path="src/components/onboarding/OnboardingWizard.tsx">
-"use client";
+<file path="src/lib/auth/admin.ts">
+import { User } from "@supabase/supabase-js";
+import { createAdminClient } from "@/lib/supabase/server";
+import { isWhitelistedAdminEmail } from "@/lib/auth/admin-client";
+
+export { HARDCODED_ADMIN_EMAILS, isWhitelistedAdminEmail } from "@/lib/auth/admin-client";
 
 /**
- * OnboardingWizard — Unified DFY Onboarding Flow
- * ───────────────────────────────────────────────────────────────
- * Order: Clinic → Contact → CRM → Plan → Receptionist → Documents
- *        (sign) → Payment (embedded) → Account (password) → done.
- *
- * This replaces the old two-stage flow (Google Sites doc-signing hub
- * → external payment redirect → separate manual account creation)
- * with everything happening on-domain, in one continuous wizard.
- *
- * KEY DESIGN DECISION — why the clinic record is created mid-flow,
- * not at the very end:
- * The user-visible step order is "sign documents → pay → sign up",
- * but Dodo's checkout session needs a real clinic_id to attach as
- * metadata (so the webhook that confirms payment can find the right
- * clinic). So /api/onboarding/start (creating the clinic row +
- * signed_agreements) fires right after the Documents step, BEFORE
- * payment — invisibly to the user, who just sees "Continue" advance
- * them to Payment like any other step. The auth LOGIN (email +
- * password) is still created last, in /api/onboarding/finish, which
- * is what "Account" step / the user's mental model of "signing up"
- * actually refers to. See api/onboarding/start/route.ts for the full
- * reasoning and the trade-off this implies (abandoned-mid-flow
- * orphan clinic rows).
+ * High-performance, zero-write admin verification.
+ * Safe for proxy/middleware execution.
  */
-import { useState } from "react";
-import { motion, AnimatePresence, type Variants } from "framer-motion";
-import {
-  Building2, Globe, Phone, Mail, Database,
-  Bot, ArrowRight, ArrowLeft, AlertCircle, Loader2,
-} from "lucide-react";
-import LogoMark from "@/components/LogoMark";
-import PlanSelector from "./PlanSelector";
-import DocumentSigner from "./DocumentSigner";
-import EmbeddedCheckout from "./EmbeddedCheckout";
-import AccountStep from "./AccountStep";
-import type { CrmProvider, PlanTier } from "@/types/database";
-import type { LegalDocument } from "@/lib/legal-docs";
+export async function verifyAdminStatus(user: User | null): Promise<boolean> {
+  if (!user) return false;
 
-/* ─── Step config ───────────────────────────────────────────────── */
-const STEPS = ["Clinic", "Contact", "CRM", "Plan", "Receptionist", "Documents", "Payment", "Account"] as const;
-type Step = number;
+  const email = user.email?.toLowerCase().trim();
 
-const CRM_OPTIONS: { value: CrmProvider; label: string }[] = [
-  { value: "jane",                label: "Jane App" },
-  { value: "cliniko",             label: "Cliniko" },
-  { value: "mindbody",            label: "Mindbody" },
-  { value: "vagaro",               label: "Vagaro" },
-  { value: "acuity",               label: "Acuity Scheduling" },
-  { value: "square_appointments",  label: "Square Appointments" },
-  { value: "hubspot",              label: "HubSpot" },
-  { value: "other",                label: "Other" },
-  { value: "none",                 label: "I don't use one yet" },
-];
+  // 1. In-memory check against whitelisted admin emails
+  if (isWhitelistedAdminEmail(email)) {
+    return true;
+  }
 
-interface FormState {
-  clinicName: string;
-  website: string;
-  phoneNumber: string;
-  contactEmail: string;
-  crmProvider: CrmProvider | "";
-  crmOtherName: string;
-  planTier: PlanTier | "";
-  receptionistName: string;
-  signerName: string;
+  // 2. Cryptographically signed JWT claims (zero I/O)
+  if (user.app_metadata?.role === "admin" || user.user_metadata?.role === "admin") {
+    return true;
+  }
+
+  // 3. Database read fallback via Service Role (read-only query)
+  try {
+    const adminSupabase = createAdminClient();
+    const { data: profile, error } = await adminSupabase
+      .from("profiles")
+      .select("role")
+      .eq("id", user.id)
+      .maybeSingle();
+
+    if (!error && profile?.role === "admin") {
+      return true;
+    }
+  } catch (dbErr) {
+    console.warn("[Admin Auth] Database role lookup failed:", dbErr);
+  }
+
+  return false;
+}
+</file>
+
+<file path="src/lib/retell/provision.ts">
+// src/lib/retell/provision.ts
+import Retell from "retell-sdk";
+import { createAdminClient } from "@/lib/supabase/server";
+import type { Database } from "@/types/database";
+
+type Clinic = Database["public"]["Tables"]["clinics"]["Row"];
+
+function getClient() {
+  return new Retell({ apiKey: process.env.RETELL_API_KEY! });
 }
 
-const slideVariants: Variants = {
-  enter: { opacity: 0, x: 24 },
-  center: { opacity: 1, x: 0, transition: { duration: 0.3, ease: "easeOut" } },
-  exit: { opacity: 0, x: -24, transition: { duration: 0.2, ease: "easeIn" } },
-};
+const DEFAULT_VOICE_ID = "11labs-Cimo";
 
-/* ─── Field wrapper ─────────────────────────────────────────────── */
-function Field({ label, icon: Icon, children, hint }: {
-  label: string; icon: React.ElementType; children: React.ReactNode; hint?: string;
-}) {
-  return (
-    <div>
-      <label className="block text-xs font-semibold mb-1.5" style={{ color: "var(--text-secondary)" }}>
-        {label}
-      </label>
-      <div className="relative">
-        <Icon size={15} className="absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" style={{ color: "var(--text-muted)" }} aria-hidden="true" />
-        {children}
-      </div>
-      {hint && <p className="text-[11px] mt-1" style={{ color: "var(--text-muted)" }}>{hint}</p>}
-    </div>
-  );
+function buildSystemPrompt(clinic: Clinic): string {
+  const crmLine =
+    clinic.crm_provider === "none"
+      ? "This clinic does not yet use scheduling software — take a message and confirm a callback time instead of attempting to book directly."
+      : `This clinic uses ${clinic.crm_other_name || clinic.crm_provider} for scheduling. Booking tools will be attached separately by the agency.`;
+
+  return `You are ${clinic.receptionist_name}, the AI phone receptionist for ${clinic.name}.
+
+Your job is to answer inbound calls professionally and warmly: "Thank you for calling ${clinic.name}, this is ${clinic.receptionist_name}, how can I help you today?"
+
+${crmLine}
+
+If a caller describes a medical emergency, use the transfer_to_staff tool immediately.
+Keep responses concise and natural for a phone conversation. Confirm appointment times and names before ending the call.`;
 }
 
-const inputClass = "w-full pl-9 pr-3 py-2.5 rounded-xl text-sm outline-none transition-colors";
-const inputStyle = { background: "var(--bg-sunken)", border: "1px solid var(--border-subtle)", color: "var(--text-primary)" } as const;
+export interface ProvisionResult {
+  success: boolean;
+  agentId?: string;
+  phoneNumber?: string;
+  llmId?: string;
+  error?: string;
+}
 
-export default function OnboardingWizard() {
-  const [step, setStep] = useState<Step>(0);
-  const [error, setError] = useState<string | null>(null);
-  const [creatingClinic, setCreatingClinic] = useState(false);
-  const [loadingCheckout, setLoadingCheckout] = useState(false);
+export async function provisionAiReceptionistAgent(clinic: Clinic): Promise<ProvisionResult> {
+  const supabase = createAdminClient();
+  const client = getClient();
 
-  // Populated once /api/onboarding/start succeeds (after Documents step).
-  const [clinicId, setClinicId] = useState<string | null>(null);
-  const [checkoutUrl, setCheckoutUrl] = useState<string | null>(null);
+  let createdLlmId: string | null = null;
+  let createdAgentId: string | null = null;
 
-  const [form, setForm] = useState<FormState>({
-    clinicName: "", website: "", phoneNumber: "", contactEmail: "",
-    crmProvider: "", crmOtherName: "", planTier: "", receptionistName: "", signerName: "",
-  });
-  const [docsSigned, setDocsSigned] = useState(false);
-  // Populated by DocumentSigner once it fetches the active documents
-  // — this is what /api/onboarding/start's signedDocuments payload
-  // is built from, so document_version reflects what was actually
-  // shown, instead of a hardcoded "PLACEHOLDER-v0".
-  const [legalDocuments, setLegalDocuments] = useState<LegalDocument[]>([]);
+  try {
+    const escalationNumber = clinic.escalation_phone_number || clinic.phone_number;
 
-  const update = <K extends keyof FormState>(key: K, value: FormState[K]) =>
-    setForm((f) => ({ ...f, [key]: value }));
+    // Step 1: Create LLM Response Engine
+    const llm = await client.llm.create({
+      model: "gpt-4.1",
+      general_prompt: buildSystemPrompt(clinic),
+      general_tools: [
+        {
+          type: "transfer_call",
+          name: "transfer_to_staff",
+          description: "Use when caller has an urgent medical concern or asks for a human.",
+          transfer_destination: {
+            type: "predefined",
+            number: escalationNumber,
+          },
+          transfer_option: { type: "warm_transfer" },
+        },
+      ],
+      default_dynamic_variables: {
+        clinic_id: clinic.id,
+        clinic_name: clinic.name,
+        receptionist_name: clinic.receptionist_name,
+      },
+    });
+    createdLlmId = llm.llm_id;
 
-  function stepValid(): boolean {
-    switch (step) {
-      case 0: return form.clinicName.trim().length > 0;
-      case 1: return form.phoneNumber.trim().length > 0 && form.contactEmail.trim().length > 0;
-      case 2: return form.crmProvider !== "" && (form.crmProvider !== "other" || form.crmOtherName.trim().length > 0);
-      case 3: return form.planTier !== "";
-      case 4: return form.receptionistName.trim().length > 0;
-      case 5: return docsSigned;
-      case 6: return true; // Payment step advances via the embedded checkout's onClosed event, not Continue
-      default: return false;
-    }
-  }
+    // Step 2: Create Retell Agent
+    const agent = await client.agent.create({
+      agent_name: `${clinic.name} — ${clinic.receptionist_name}`,
+      voice_id: DEFAULT_VOICE_ID,
+      response_engine: { type: "retell-llm", llm_id: llm.llm_id },
+    });
+    createdAgentId = agent.agent_id;
 
-  function back() {
-    setError(null);
-    setStep((s) => Math.max(s - 1, 0) as Step);
-  }
+    // Step 3: Purchase Shadow Number with Resilient Fallback
+    const areaCodeMatch = clinic.phone_number.match(/^\+?1?(\d{3})/);
+    const areaCode = areaCodeMatch ? parseInt(areaCodeMatch[1], 10) : undefined;
 
-  /**
-   * Advancing past the Documents step (5 → 6) is when
-   * /api/onboarding/start actually runs — see file-level doc comment
-   * for why this happens here rather than at the very end.
-   */
-  async function next() {
-    if (!stepValid()) return;
-    setError(null);
-
-    if (step === 5) {
-      setCreatingClinic(true);
-      try {
-        const res = await fetch("/api/onboarding/start", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            clinicName: form.clinicName,
-            website: form.website || null,
-            phoneNumber: form.phoneNumber,
-            contactEmail: form.contactEmail,
-            crmProvider: form.crmProvider,
-            crmOtherName: form.crmProvider === "other" ? form.crmOtherName : null,
-            receptionistName: form.receptionistName,
-            planTier: form.planTier,
-            signedDocuments: legalDocuments.map((doc) => ({
-              documentType: doc.type,
-              documentVersion: doc.version,
-              signerName: form.signerName,
-            })),
-          }),
-        });
-        const json = await res.json();
-
-        if (!res.ok) {
-          setError(json.error || "Could not save your information. Please try again.");
-          setCreatingClinic(false);
-          return;
-        }
-
-        setClinicId(json.clinicId);
-        setCreatingClinic(false);
-        setStep(6);
-
-        // Immediately kick off checkout session creation so the
-        // payment step doesn't show its own extra loading state on
-        // top of this one.
-        setLoadingCheckout(true);
-        const checkoutRes = await fetch("/api/onboarding/checkout", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ clinicId: json.clinicId }),
-        });
-        const checkoutJson = await checkoutRes.json();
-        setLoadingCheckout(false);
-
-        if (!checkoutRes.ok) {
-          setError(checkoutJson.error || "Could not start payment. Please try again.");
-          return;
-        }
-        setCheckoutUrl(checkoutJson.checkoutUrl);
-      } catch {
-        setError("Network error — please check your connection and try again.");
-        setCreatingClinic(false);
-        setLoadingCheckout(false);
-      }
-      return;
+    let phoneNumberRecord;
+    try {
+      phoneNumberRecord = await client.phoneNumber.create({
+        area_code: areaCode,
+        nickname: `${clinic.name} (Pyrexx shadow number)`,
+        inbound_agents: [{ agent_id: agent.agent_id, weight: 1 }],
+      });
+    } catch (areaCodeErr) {
+      console.warn(`[Provisioning] Area code ${areaCode} unavailable. Retrying with global inventory...`, areaCodeErr);
+      // Fallback: Purchase without strict area code constraint
+      phoneNumberRecord = await client.phoneNumber.create({
+        nickname: `${clinic.name} (Pyrexx shadow number - fallback)`,
+        inbound_agents: [{ agent_id: agent.agent_id, weight: 1 }],
+      });
     }
 
-    setStep((s) => Math.min(s + 1, STEPS.length - 1) as Step);
+    // Step 4: Persist State
+    await supabase
+      .from("clinics")
+      .update({
+        agent_id: agent.agent_id,
+        agent_phone_number: phoneNumberRecord.phone_number,
+        agent_provisioning_status: "provisioned",
+        agent_provisioning_error: null,
+      })
+      .eq("id", clinic.id);
+
+    return {
+      success: true,
+      agentId: agent.agent_id,
+      phoneNumber: phoneNumberRecord.phone_number,
+      llmId: llm.llm_id,
+    };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "Telephony provisioning failed";
+    console.error(`[Provisioning Error] Clinic ${clinic.id}:`, message);
+
+    // Complete Multi-Resource Rollback
+    await Promise.allSettled([
+      createdAgentId ? client.agent.delete(createdAgentId) : Promise.resolve(),
+      createdLlmId ? client.llm.delete(createdLlmId) : Promise.resolve(),
+    ]);
+
+    await supabase
+      .from("clinics")
+      .update({ agent_provisioning_status: "failed", agent_provisioning_error: message })
+      .eq("id", clinic.id);
+
+    return { success: false, error: message };
   }
-
-  return (
-    <div className="min-h-screen flex items-center justify-center px-4 py-8" style={{ background: "var(--bg-base)" }}>
-      <div className="w-full max-w-md flex flex-col gap-5">
-        {/* Logo */}
-        <div className="flex flex-col items-center gap-2.5">
-          <LogoMark size={44} />
-          <div className="text-center">
-            <h1 className="text-lg font-extrabold" style={{ color: "var(--text-primary)" }}>
-              <span style={{ color: "var(--teal)" }}>Pyrexx</span> AI
-            </h1>
-            <p className="text-xs mt-0.5" style={{ color: "var(--text-muted)" }}>
-              Let's get your AI Receptionist set up
-            </p>
-          </div>
-        </div>
-
-        {/* Progress */}
-        <div className="flex items-center gap-1" role="group" aria-label="Onboarding progress">
-          {STEPS.map((label, i) => (
-            <div key={label} className="flex-1 flex flex-col gap-1.5 items-center">
-              <div className="h-1.5 w-full rounded-full transition-colors"
-                style={{ background: i <= step ? "var(--teal)" : "var(--bg-sunken)" }} aria-hidden="true" />
-              <span className="text-[9px] font-medium hidden sm:block text-center leading-tight"
-                style={{ color: i === step ? "var(--teal-text)" : "var(--text-muted)" }}>
-                {label}
-              </span>
-            </div>
-          ))}
-        </div>
-
-        {/* Card */}
-        <div className="card p-6 md:p-7 overflow-hidden">
-          <AnimatePresence mode="wait" initial={false}>
-            <motion.div key={step} variants={slideVariants} initial="enter" animate="center" exit="exit" className="flex flex-col gap-4">
-
-              {/* ── Step 0: Clinic ─────────────────────────────── */}
-              {step === 0 && (
-                <>
-                  <div>
-                    <h2 className="text-base font-bold" style={{ color: "var(--text-primary)" }}>Tell us about your clinic</h2>
-                    <p className="text-xs mt-0.5" style={{ color: "var(--text-muted)" }}>This appears on your dashboard and reports.</p>
-                  </div>
-                  <Field label="Clinic Name" icon={Building2}>
-                    <input className={inputClass} style={inputStyle} value={form.clinicName}
-                      onChange={(e) => update("clinicName", e.target.value)} placeholder="Radiance MedSpa & Wellness" required />
-                  </Field>
-                  <Field label="Website" icon={Globe} hint="Optional — helps us match your brand voice.">
-                    <input className={inputClass} style={inputStyle} value={form.website}
-                      onChange={(e) => update("website", e.target.value)} placeholder="radiancemedspa.com" type="url" />
-                  </Field>
-                </>
-              )}
-
-              {/* ── Step 1: Contact ────────────────────────────── */}
-              {step === 1 && (
-                <>
-                  <div>
-                    <h2 className="text-base font-bold" style={{ color: "var(--text-primary)" }}>How do we reach you?</h2>
-                    <p className="text-xs mt-0.5" style={{ color: "var(--text-muted)" }}>The phone number is what your AI Receptionist will answer.</p>
-                  </div>
-                  <Field label="Clinic Phone Number" icon={Phone} hint="The number your AI Receptionist will be connected to.">
-                    <input className={inputClass} style={inputStyle} value={form.phoneNumber}
-                      onChange={(e) => update("phoneNumber", e.target.value)} placeholder="+1 (305) 555-0182" type="tel" required />
-                  </Field>
-                  <Field label="Contact Email" icon={Mail} hint="Where we'll send setup updates and your dashboard invite.">
-                    <input className={inputClass} style={inputStyle} value={form.contactEmail}
-                      onChange={(e) => update("contactEmail", e.target.value)} placeholder="you@clinic.com" type="email" required />
-                  </Field>
-                </>
-              )}
-
-              {/* ── Step 2: CRM ────────────────────────────────── */}
-              {step === 2 && (
-                <>
-                  <div>
-                    <h2 className="text-base font-bold" style={{ color: "var(--text-primary)" }}>What do you use for bookings?</h2>
-                    <p className="text-xs mt-0.5" style={{ color: "var(--text-muted)" }}>We'll connect your AI Receptionist to it during setup.</p>
-                  </div>
-                  <Field label="CRM / Booking Software" icon={Database}>
-                    <select className={`${inputClass} appearance-none cursor-pointer`} style={inputStyle}
-                      value={form.crmProvider} onChange={(e) => update("crmProvider", e.target.value as CrmProvider)} required>
-                      <option value="" disabled>Select one…</option>
-                      {CRM_OPTIONS.map((opt) => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
-                    </select>
-                  </Field>
-                  {form.crmProvider === "other" && (
-                    <Field label="Which one?" icon={Database}>
-                      <input className={inputClass} style={inputStyle} value={form.crmOtherName}
-                        onChange={(e) => update("crmOtherName", e.target.value)} placeholder="e.g. Zenoti" required />
-                    </Field>
-                  )}
-                </>
-              )}
-
-              {/* ── Step 3: Plan ───────────────────────────────── */}
-              {step === 3 && (
-                <>
-                  <div>
-                    <h2 className="text-base font-bold" style={{ color: "var(--text-primary)" }}>Choose your plan</h2>
-                    <p className="text-xs mt-0.5" style={{ color: "var(--text-muted)" }}>You can change tiers later from your dashboard.</p>
-                  </div>
-                  <PlanSelector selected={form.planTier} onSelect={(tier) => update("planTier", tier)} />
-                </>
-              )}
-
-              {/* ── Step 4: Receptionist ────────────────────────── */}
-              {step === 4 && (
-                <>
-                  <div>
-                    <h2 className="text-base font-bold" style={{ color: "var(--text-primary)" }}>Name your AI Receptionist</h2>
-                    <p className="text-xs mt-0.5" style={{ color: "var(--text-muted)" }}>
-                      This is how it introduces itself on every call — e.g. "Thank you for calling {form.clinicName || "your clinic"}, this is ___."
-                    </p>
-                  </div>
-                  <Field label="Receptionist Name" icon={Bot}>
-                    <input className={inputClass} style={inputStyle} value={form.receptionistName}
-                      onChange={(e) => update("receptionistName", e.target.value)} placeholder="Aria" required />
-                  </Field>
-                </>
-              )}
-
-              {/* ── Step 5: Documents ───────────────────────────── */}
-              {step === 5 && (
-                <>
-                  <div>
-                    <h2 className="text-base font-bold" style={{ color: "var(--text-primary)" }}>Review & sign</h2>
-                    <p className="text-xs mt-0.5" style={{ color: "var(--text-muted)" }}>Last step before payment.</p>
-                  </div>
-                  <DocumentSigner
-                    signerName={form.signerName}
-                    onSignerNameChange={(name) => update("signerName", name)}
-                    allSigned={docsSigned}
-                    onAllSignedChange={setDocsSigned}
-                    onDocumentsLoaded={setLegalDocuments}
-                  />
-                </>
-              )}
-
-              {/* ── Step 6: Payment ─────────────────────────────── */}
-              {step === 6 && (
-                <>
-                  <div>
-                    <h2 className="text-base font-bold" style={{ color: "var(--text-primary)" }}>Payment</h2>
-                    <p className="text-xs mt-0.5" style={{ color: "var(--text-muted)" }}>Secure checkout — your card is processed by Dodo Payments.</p>
-                  </div>
-                  {loadingCheckout || !checkoutUrl ? (
-                    <div className="flex flex-col items-center justify-center gap-2 py-16">
-                      <Loader2 size={22} className="animate-spin" style={{ color: "var(--teal)" }} aria-hidden="true" />
-                      <p className="text-xs font-medium" style={{ color: "var(--text-muted)" }}>Preparing secure checkout…</p>
-                    </div>
-                  ) : (
-                    <EmbeddedCheckout
-                      checkoutUrl={checkoutUrl}
-                      onClosed={() => setStep(7)}
-                    />
-                  )}
-                </>
-              )}
-
-              {/* ── Step 7: Account ─────────────────────────────── */}
-              {step === 7 && clinicId && (
-                <AccountStep clinicId={clinicId} contactEmail={form.contactEmail} />
-              )}
-
-              {/* Error */}
-              {error && (
-                <div className="flex items-start gap-2 px-3 py-2.5 rounded-xl text-xs" style={{ background: "var(--error-surface)", color: "var(--error-text)" }} role="alert">
-                  <AlertCircle size={14} className="flex-shrink-0 mt-0.5" aria-hidden="true" />
-                  <span>{error}</span>
-                </div>
-              )}
-            </motion.div>
-          </AnimatePresence>
-
-          {/* Nav buttons — hidden on Payment (advances via the embed's own close event) and Account (has its own submit) */}
-          {step < 6 && (
-            <div className="flex items-center gap-3 mt-6">
-              {step > 0 && (
-                <button type="button" onClick={back}
-                  className="flex items-center gap-1.5 px-4 py-2.5 rounded-xl text-sm font-semibold cursor-pointer transition-colors"
-                  style={{ background: "var(--bg-sunken)", color: "var(--text-secondary)", border: "1px solid var(--border-subtle)" }}>
-                  <ArrowLeft size={14} aria-hidden="true" /> Back
-                </button>
-              )}
-              <div className="flex-1" />
-              <button type="button" onClick={next} disabled={!stepValid() || creatingClinic}
-                className="flex items-center gap-1.5 px-5 py-2.5 rounded-xl text-sm font-semibold cursor-pointer transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
-                style={{ background: "var(--teal)", color: "#fff" }}>
-                {creatingClinic && <Loader2 size={14} className="animate-spin" aria-hidden="true" />}
-                {creatingClinic ? "Saving…" : "Continue"} {!creatingClinic && <ArrowRight size={14} aria-hidden="true" />}
-              </button>
-            </div>
-          )}
-        </div>
-
-        <p className="text-center text-xs" style={{ color: "var(--text-muted)" }}>
-          Already have an account?{" "}
-          <a href="/login" className="font-semibold" style={{ color: "var(--teal-text)" }}>Sign in</a>
-        </p>
-      </div>
-    </div>
-  );
 }
 </file>
 
@@ -6864,6 +6598,482 @@ export type PlanTier = Database["public"]["Enums"]["plan_tier"];
 export type ProvisioningStatus = Database["public"]["Enums"]["provisioning_status"];
 </file>
 
+<file path="src/components/onboarding/OnboardingWizard.tsx">
+"use client";
+
+import { useState } from "react";
+import { useRouter } from "next/navigation";
+import { motion, AnimatePresence, type Variants } from "framer-motion";
+import {
+  Building2, Globe, Phone, Mail, Database,
+  Bot, ArrowRight, ArrowLeft, AlertCircle, Loader2,
+} from "lucide-react";
+import LogoMark from "@/components/LogoMark";
+import PlanSelector from "./PlanSelector";
+import DocumentSigner from "./DocumentSigner";
+import EmbeddedCheckout from "./EmbeddedCheckout";
+import AccountStep from "./AccountStep";
+import type { CrmProvider, PlanTier } from "@/types/database";
+import type { LegalDocument } from "@/lib/legal-docs";
+
+/* ─── Step config ───────────────────────────────────────────────── */
+const STEPS = ["Clinic", "Contact", "CRM", "Plan", "Receptionist", "Documents", "Payment", "Account"] as const;
+type Step = number;
+
+const CRM_OPTIONS: { value: CrmProvider; label: string }[] = [
+  { value: "jane",                label: "Jane App" },
+  { value: "cliniko",             label: "Cliniko" },
+  { value: "mindbody",            label: "Mindbody" },
+  { value: "vagaro",               label: "Vagaro" },
+  { value: "acuity",               label: "Acuity Scheduling" },
+  { value: "square_appointments",  label: "Square Appointments" },
+  { value: "hubspot",              label: "HubSpot" },
+  { value: "other",                label: "Other" },
+  { value: "none",                 label: "I don't use one yet" },
+];
+
+interface FormState {
+  clinicName: string;
+  website: string;
+  phoneNumber: string;
+  contactEmail: string;
+  crmProvider: CrmProvider | "";
+  crmOtherName: string;
+  planTier: PlanTier | "";
+  receptionistName: string;
+  signerName: string;
+}
+
+const slideVariants: Variants = {
+  enter: { opacity: 0, x: 24 },
+  center: { opacity: 1, x: 0, transition: { duration: 0.3, ease: "easeOut" } },
+  exit: { opacity: 0, x: -24, transition: { duration: 0.2, ease: "easeIn" } },
+};
+
+function Field({
+  label,
+  icon: Icon,
+  children,
+  hint,
+}: {
+  label: string;
+  icon: React.ElementType;
+  children: React.ReactNode;
+  hint?: string;
+}) {
+  return (
+    <div>
+      <label className="block text-xs font-semibold mb-1.5" style={{ color: "var(--text-secondary)" }}>
+        {label}
+      </label>
+      <div className="relative">
+        <Icon size={15} className="absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" style={{ color: "var(--text-muted)" }} aria-hidden="true" />
+        {children}
+      </div>
+      {hint && <p className="text-[11px] mt-1" style={{ color: "var(--text-muted)" }}>{hint}</p>}
+    </div>
+  );
+}
+
+const inputClass = "w-full pl-9 pr-3 py-2.5 rounded-xl text-sm outline-none transition-colors";
+const inputStyle = { background: "var(--bg-sunken)", border: "1px solid var(--border-subtle)", color: "var(--text-primary)" } as const;
+
+export default function OnboardingWizard() {
+  const router = useRouter();
+  const [step, setStep] = useState<Step>(0);
+  const [error, setError] = useState<string | null>(null);
+
+  const [checkingEmail, setCheckingEmail] = useState(false);
+  const [creatingClinic, setCreatingClinic] = useState(false);
+  const [loadingCheckout, setLoadingCheckout] = useState(false);
+
+  const [paymentPending, setPaymentPending] = useState(false);
+
+  // Populated once /api/onboarding/start succeeds (after Documents step).
+  const [clinicId, setClinicId] = useState<string | null>(null);
+  const [checkoutUrl, setCheckoutUrl] = useState<string | null>(null);
+
+  const [form, setForm] = useState<FormState>({
+    clinicName: "", website: "", phoneNumber: "", contactEmail: "",
+    crmProvider: "", crmOtherName: "", planTier: "", receptionistName: "", signerName: "",
+  });
+  const [docsSigned, setDocsSigned] = useState(false);
+  const [legalDocuments, setLegalDocuments] = useState<LegalDocument[]>([]);
+
+  const update = <K extends keyof FormState>(key: K, value: FormState[K]) =>
+    setForm((f) => ({ ...f, [key]: value }));
+
+  function stepValid(): boolean {
+    switch (step) {
+      case 0: return form.clinicName.trim().length > 0;
+      case 1: return form.phoneNumber.trim().length > 0 && form.contactEmail.trim().length > 0;
+      case 2: return form.crmProvider !== "" && (form.crmProvider !== "other" || form.crmOtherName.trim().length > 0);
+      case 3: return form.planTier !== "";
+      case 4: return form.receptionistName.trim().length > 0;
+      case 5: return docsSigned;
+      case 6: return true;
+      default: return false;
+    }
+  }
+
+  function back() {
+    setError(null);
+    setStep((s) => Math.max(s - 1, 0) as Step);
+  }
+
+  async function next() {
+    if (!stepValid()) return;
+    setError(null);
+
+    // ─── STEP 1: IMMEDIATE EMAIL CHECK ───────────────────────────
+    if (step === 1) {
+      const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+      if (!emailRegex.test(form.contactEmail.trim())) {
+        setError("Please enter a valid email address.");
+        return;
+      }
+
+      setCheckingEmail(true);
+      try {
+        const res = await fetch("/api/onboarding/check-email", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ email: form.contactEmail }),
+        });
+        const json = await res.json();
+        setCheckingEmail(false);
+
+        if (json.exists) {
+          // Email already exists: route immediately to login with email pre-filled
+          router.push(`/login?email=${encodeURIComponent(form.contactEmail.trim().toLowerCase())}&reason=exists`);
+          return;
+        }
+      } catch (err) {
+        console.warn("Email pre-check network error, continuing:", err);
+        setCheckingEmail(false);
+      }
+
+      setStep(2);
+      return;
+    }
+
+    // ─── STEP 5: SAVE CLINIC & PREPARE CHECKOUT ──────────────────
+    if (step === 5) {
+      setCreatingClinic(true);
+      try {
+        const res = await fetch("/api/onboarding/start", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            clinicName: form.clinicName,
+            website: form.website || null,
+            phoneNumber: form.phoneNumber,
+            contactEmail: form.contactEmail,
+            crmProvider: form.crmProvider,
+            crmOtherName: form.crmProvider === "other" ? form.crmOtherName : null,
+            receptionistName: form.receptionistName,
+            planTier: form.planTier,
+            signedDocuments: legalDocuments.map((doc) => ({
+              documentType: doc.type,
+              documentVersion: doc.version,
+              signerName: form.signerName,
+            })),
+          }),
+        });
+        const json = await res.json();
+
+        if (!res.ok) {
+          if (res.status === 409 || json.error?.toLowerCase().includes("already exists")) {
+            router.push(`/login?email=${encodeURIComponent(form.contactEmail.trim().toLowerCase())}&reason=exists`);
+            return;
+          }
+          setError(json.error || "Could not save your information. Please try again.");
+          setCreatingClinic(false);
+          return;
+        }
+
+        setClinicId(json.clinicId);
+        setCreatingClinic(false);
+        setStep(6);
+
+        // Pre-fetch checkout session
+        setLoadingCheckout(true);
+        const checkoutRes = await fetch("/api/onboarding/checkout", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ clinicId: json.clinicId }),
+        });
+        const checkoutJson = await checkoutRes.json();
+        setLoadingCheckout(false);
+
+        if (!checkoutRes.ok) {
+          // If checkout initialization fails, allow bypassing to password creation
+          setPaymentPending(true);
+          setError("Billing service notice: You can set up your account password now and activate billing in your dashboard.");
+          return;
+        }
+        setCheckoutUrl(checkoutJson.checkoutUrl);
+      } catch {
+        setError("Network error — please check your connection and try again.");
+        setCreatingClinic(false);
+        setLoadingCheckout(false);
+      }
+      return;
+    }
+
+    setStep((s) => Math.min(s + 1, STEPS.length - 1) as Step);
+  }
+
+  function handlePaymentBypass() {
+    setPaymentPending(true);
+    setStep(7);
+  }
+
+  return (
+    <div className="min-h-screen flex items-center justify-center px-4 py-8" style={{ background: "var(--bg-base)" }}>
+      <div className="w-full max-w-md flex flex-col gap-5">
+        {/* Logo */}
+        <div className="flex flex-col items-center gap-2.5">
+          <LogoMark size={44} />
+          <div className="text-center">
+            <h1 className="text-lg font-extrabold" style={{ color: "var(--text-primary)" }}>
+              <span style={{ color: "var(--teal)" }}>Pyrexx</span> AI
+            </h1>
+            <p className="text-xs mt-0.5" style={{ color: "var(--text-muted)" }}>
+              Let's get your AI Receptionist set up
+            </p>
+          </div>
+        </div>
+
+        {/* Progress */}
+        <div className="flex items-center gap-1" role="group" aria-label="Onboarding progress">
+          {STEPS.map((label, i) => (
+            <div key={label} className="flex-1 flex flex-col gap-1.5 items-center">
+              <div
+                className="h-1.5 w-full rounded-full transition-colors"
+                style={{ background: i <= step ? "var(--teal)" : "var(--bg-sunken)" }}
+                aria-hidden="true"
+              />
+              <span
+                className="text-[9px] font-medium hidden sm:block text-center leading-tight"
+                style={{ color: i === step ? "var(--teal-text)" : "var(--text-muted)" }}
+              >
+                {label}
+              </span>
+            </div>
+          ))}
+        </div>
+
+        {/* Card */}
+        <div className="card p-6 md:p-7 overflow-hidden">
+          <AnimatePresence mode="wait" initial={false}>
+            <motion.div key={step} variants={slideVariants} initial="enter" animate="center" exit="exit" className="flex flex-col gap-4">
+
+              {/* ── Step 0: Clinic ─────────────────────────────── */}
+              {step === 0 && (
+                <>
+                  <div>
+                    <h2 className="text-base font-bold" style={{ color: "var(--text-primary)" }}>Tell us about your clinic</h2>
+                    <p className="text-xs mt-0.5" style={{ color: "var(--text-muted)" }}>This appears on your dashboard and reports.</p>
+                  </div>
+                  <Field label="Clinic Name" icon={Building2}>
+                    <input className={inputClass} style={inputStyle} value={form.clinicName}
+                      onChange={(e) => update("clinicName", e.target.value)} placeholder="Radiance MedSpa & Wellness" required />
+                  </Field>
+                  <Field label="Website" icon={Globe} hint="Optional — helps us match your brand voice.">
+                    <input className={inputClass} style={inputStyle} value={form.website}
+                      onChange={(e) => update("website", e.target.value)} placeholder="radiancemedspa.com" type="url" />
+                  </Field>
+                </>
+              )}
+
+              {/* ── Step 1: Contact ────────────────────────────── */}
+              {step === 1 && (
+                <>
+                  <div>
+                    <h2 className="text-base font-bold" style={{ color: "var(--text-primary)" }}>How do we reach you?</h2>
+                    <p className="text-xs mt-0.5" style={{ color: "var(--text-muted)" }}>We'll verify your email immediately to streamline sign-in.</p>
+                  </div>
+                  <Field label="Clinic Phone Number" icon={Phone} hint="The number your AI Receptionist will be connected to.">
+                    <input className={inputClass} style={inputStyle} value={form.phoneNumber}
+                      onChange={(e) => update("phoneNumber", e.target.value)} placeholder="+1 (305) 555-0182" type="tel" required />
+                  </Field>
+                  <Field label="Contact Email" icon={Mail} hint="Where we'll send setup updates and your dashboard invite.">
+                    <input className={inputClass} style={inputStyle} value={form.contactEmail}
+                      onChange={(e) => update("contactEmail", e.target.value)} placeholder="you@clinic.com" type="email" required />
+                  </Field>
+                </>
+              )}
+
+              {/* ── Step 2: CRM ────────────────────────────────── */}
+              {step === 2 && (
+                <>
+                  <div>
+                    <h2 className="text-base font-bold" style={{ color: "var(--text-primary)" }}>What do you use for bookings?</h2>
+                    <p className="text-xs mt-0.5" style={{ color: "var(--text-muted)" }}>We'll connect your AI Receptionist to it during setup.</p>
+                  </div>
+                  <Field label="CRM / Booking Software" icon={Database}>
+                    <select className={`${inputClass} appearance-none cursor-pointer`} style={inputStyle}
+                      value={form.crmProvider} onChange={(e) => update("crmProvider", e.target.value as CrmProvider)} required>
+                      <option value="" disabled>Select one…</option>
+                      {CRM_OPTIONS.map((opt) => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
+                    </select>
+                  </Field>
+                  {form.crmProvider === "other" && (
+                    <Field label="Which one?" icon={Database}>
+                      <input className={inputClass} style={inputStyle} value={form.crmOtherName}
+                        onChange={(e) => update("crmOtherName", e.target.value)} placeholder="e.g. Zenoti" required />
+                    </Field>
+                  )}
+                </>
+              )}
+
+              {/* ── Step 3: Plan ───────────────────────────────── */}
+              {step === 3 && (
+                <>
+                  <div>
+                    <h2 className="text-base font-bold" style={{ color: "var(--text-primary)" }}>Choose your plan</h2>
+                    <p className="text-xs mt-0.5" style={{ color: "var(--text-muted)" }}>You can change tiers later from your dashboard.</p>
+                  </div>
+                  <PlanSelector selected={form.planTier} onSelect={(tier) => update("planTier", tier)} />
+                </>
+              )}
+
+              {/* ── Step 4: Receptionist ────────────────────────── */}
+              {step === 4 && (
+                <>
+                  <div>
+                    <h2 className="text-base font-bold" style={{ color: "var(--text-primary)" }}>Name your AI Receptionist</h2>
+                    <p className="text-xs mt-0.5" style={{ color: "var(--text-muted)" }}>
+                      This is how it introduces itself on every call — e.g. "Thank you for calling {form.clinicName || "your clinic"}, this is ___."
+                    </p>
+                  </div>
+                  <Field label="Receptionist Name" icon={Bot}>
+                    <input className={inputClass} style={inputStyle} value={form.receptionistName}
+                      onChange={(e) => update("receptionistName", e.target.value)} placeholder="Aria" required />
+                  </Field>
+                </>
+              )}
+
+              {/* ── Step 5: Documents ───────────────────────────── */}
+              {step === 5 && (
+                <>
+                  <div>
+                    <h2 className="text-base font-bold" style={{ color: "var(--text-primary)" }}>Review & sign</h2>
+                    <p className="text-xs mt-0.5" style={{ color: "var(--text-muted)" }}>Last step before payment.</p>
+                  </div>
+                  <DocumentSigner
+                    signerName={form.signerName}
+                    onSignerNameChange={(name) => update("signerName", name)}
+                    allSigned={docsSigned}
+                    onAllSignedChange={setDocsSigned}
+                    onDocumentsLoaded={setLegalDocuments}
+                  />
+                </>
+              )}
+
+              {/* ── Step 6: Payment ─────────────────────────────── */}
+              {step === 6 && (
+                <>
+                  <div>
+                    <h2 className="text-base font-bold" style={{ color: "var(--text-primary)" }}>Payment</h2>
+                    <p className="text-xs mt-0.5" style={{ color: "var(--text-muted)" }}>
+                      Secure checkout — processed by Dodo Payments.
+                    </p>
+                  </div>
+                  {loadingCheckout || !checkoutUrl ? (
+                    <div className="flex flex-col items-center justify-center gap-3 py-12 text-center">
+                      <Loader2 size={24} className="animate-spin" style={{ color: "var(--teal)" }} aria-hidden="true" />
+                      <p className="text-xs font-medium" style={{ color: "var(--text-muted)" }}>Preparing checkout session…</p>
+                      <button
+                        type="button"
+                        onClick={handlePaymentBypass}
+                        className="mt-2 text-xs font-semibold underline text-teal-600 dark:text-teal-400 cursor-pointer"
+                      >
+                        Skip and complete account password setup now
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="flex flex-col gap-3">
+                      <EmbeddedCheckout
+                        checkoutUrl={checkoutUrl}
+                        onClosed={() => setStep(7)}
+                        onError={() => setPaymentPending(true)}
+                      />
+                      <div className="pt-2 text-center border-t" style={{ borderColor: "var(--border-subtle)" }}>
+                        <button
+                          type="button"
+                          onClick={handlePaymentBypass}
+                          className="text-xs font-semibold py-1.5 transition-colors cursor-pointer hover:underline"
+                          style={{ color: "var(--text-muted)" }}
+                        >
+                          Complete payment later? Set up your password now &rarr;
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </>
+              )}
+
+              {/* ── Step 7: Account ─────────────────────────────── */}
+              {step === 7 && clinicId && (
+                <AccountStep
+                  clinicId={clinicId}
+                  contactEmail={form.contactEmail}
+                  paymentPending={paymentPending}
+                />
+              )}
+
+              {/* Error Banner */}
+              {error && (
+                <div className="flex items-start gap-2 px-3 py-2.5 rounded-xl text-xs" style={{ background: "var(--error-surface)", color: "var(--error-text)" }} role="alert">
+                  <AlertCircle size={14} className="flex-shrink-0 mt-0.5" aria-hidden="true" />
+                  <span>{error}</span>
+                </div>
+              )}
+            </motion.div>
+          </AnimatePresence>
+
+          {/* Navigation Controls */}
+          {step < 6 && (
+            <div className="flex items-center gap-3 mt-6">
+              {step > 0 && (
+                <button
+                  type="button"
+                  onClick={back}
+                  disabled={checkingEmail || creatingClinic}
+                  className="flex items-center gap-1.5 px-4 py-2.5 rounded-xl text-sm font-semibold cursor-pointer transition-colors"
+                  style={{ background: "var(--bg-sunken)", color: "var(--text-secondary)", border: "1px solid var(--border-subtle)" }}
+                >
+                  <ArrowLeft size={14} aria-hidden="true" /> Back
+                </button>
+              )}
+              <div className="flex-1" />
+              <button
+                type="button"
+                onClick={next}
+                disabled={!stepValid() || checkingEmail || creatingClinic}
+                className="flex items-center gap-1.5 px-5 py-2.5 rounded-xl text-sm font-semibold cursor-pointer transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                style={{ background: "var(--teal)", color: "#fff" }}
+              >
+                {(checkingEmail || creatingClinic) && <Loader2 size={14} className="animate-spin" aria-hidden="true" />}
+                {checkingEmail ? "Checking email…" : creatingClinic ? "Saving…" : "Continue"}{" "}
+                {!checkingEmail && !creatingClinic && <ArrowRight size={14} aria-hidden="true" />}
+              </button>
+            </div>
+          )}
+        </div>
+
+        <p className="text-center text-xs" style={{ color: "var(--text-muted)" }}>
+          Already have an account?{" "}
+          <a href="/login" className="font-semibold" style={{ color: "var(--teal-text)" }}>Sign in</a>
+        </p>
+      </div>
+    </div>
+  );
+}
+</file>
+
 <file path="tailwind.config.ts">
 import type { Config } from "tailwindcss";
 
@@ -6948,7 +7158,7 @@ export default config;
 import { useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { motion } from "framer-motion";
-import { Mail, Lock, AlertCircle, Loader2, Eye, EyeOff } from "lucide-react";
+import { Mail, Lock, AlertCircle, Loader2, Eye, EyeOff, Info } from "lucide-react";
 import { createClient } from "@/lib/supabase/client";
 import { isWhitelistedAdminEmail } from "@/lib/auth/admin-client";
 import LogoMark from "@/components/LogoMark";
@@ -6956,7 +7166,11 @@ import LogoMark from "@/components/LogoMark";
 export default function LoginForm() {
   const router = useRouter();
   const searchParams = useSearchParams();
-  const [email, setEmail] = useState("");
+
+  const queryEmail = searchParams.get("email") || "";
+  const reason = searchParams.get("reason");
+
+  const [email, setEmail] = useState(queryEmail);
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -7034,6 +7248,23 @@ export default function LoginForm() {
           </div>
         </div>
 
+        {reason === "exists" && (
+          <div
+            className="flex items-start gap-2.5 p-3 rounded-xl text-xs leading-relaxed"
+            style={{
+              background: "var(--info-surface)",
+              color: "var(--info-text)",
+              border: "1px solid rgba(29, 78, 216, 0.2)",
+            }}
+            role="status"
+          >
+            <Info size={15} className="flex-shrink-0 mt-0.5" aria-hidden="true" />
+            <span>
+              An account with this email already exists. Enter your password below to sign in.
+            </span>
+          </div>
+        )}
+
         <form onSubmit={handleSubmit} className="flex flex-col gap-4">
           <div>
             <label htmlFor="email" className="block text-xs font-semibold mb-1.5" style={{ color: "var(--text-secondary)" }}>
@@ -7068,6 +7299,7 @@ export default function LoginForm() {
                 autoComplete="current-password"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
+                autoFocus={Boolean(queryEmail)}
                 className="w-full pl-9 py-2.5 rounded-xl text-sm outline-none transition-colors"
                 style={{ paddingRight: "2.5rem", background: "var(--bg-sunken)", border: "1px solid var(--border-subtle)", color: "var(--text-primary)" }}
                 placeholder="••••••••"
@@ -7110,258 +7342,6 @@ export default function LoginForm() {
         </p>
       </motion.div>
     </div>
-  );
-}
-</file>
-
-<file path="src/app/page.tsx">
-import { redirect } from "next/navigation";
-import { Suspense } from "react";
-import { createClient } from "@/lib/supabase/server";
-import { verifyAdminStatus } from "@/lib/auth/admin";
-import DashboardHome from "@/components/DashboardHome";
-
-export const metadata = {
-  title: "Client Dashboard | Pyrexx AI",
-  description: "Monitor live call activity, bookings, and AI receptionist performance.",
-};
-
-interface PageProps {
-  searchParams: Promise<{ [key: string]: string | string[] | undefined }>;
-}
-
-export default async function HomePage({ searchParams }: PageProps) {
-  const params = await searchParams;
-  const previewClinicId = typeof params.previewClinicId === "string" ? params.previewClinicId : undefined;
-  const tab = typeof params.tab === "string" ? params.tab : "dashboard";
-
-  const supabase = await createClient();
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-
-  if (!user) {
-    redirect("/login");
-  }
-
-  const isAdmin = await verifyAdminStatus(user);
-
-  // If an Admin visits `/` without inspecting a clinic, redirect to Command Center
-  if (isAdmin && !previewClinicId) {
-    redirect("/admin");
-  }
-
-  let clinicId: string | undefined = undefined;
-  let clinicName: string | undefined = undefined;
-  let isInspectionMode = false;
-
-  if (isAdmin && previewClinicId) {
-    // Admin is actively inspecting a tenant dashboard
-    isInspectionMode = true;
-    clinicId = previewClinicId;
-
-    const { data: inspectedClinic } = await supabase
-      .from("clinics")
-      .select("name")
-      .eq("id", previewClinicId)
-      .single();
-
-    clinicName = inspectedClinic?.name || "Inspected Clinic";
-  } else {
-    // Standard clinic user (owner/staff): look up their assigned clinic_id
-    const { data: profile } = await supabase
-      .from("profiles")
-      .select("clinic_id, role, full_name")
-      .eq("id", user.id)
-      .single();
-
-    if (profile?.clinic_id) {
-      clinicId = profile.clinic_id;
-
-      const { data: clinic } = await supabase
-        .from("clinics")
-        .select("name")
-        .eq("id", profile.clinic_id)
-        .single();
-
-      clinicName = clinic?.name || profile.full_name || "My Clinic";
-    }
-  }
-
-  return (
-    <main className="relative min-h-screen">
-      <Suspense fallback={null}>
-        <DashboardHome
-          initialClinicId={clinicId}
-          isAdmin={isAdmin}
-          isInspectionMode={isInspectionMode}
-          previewClinicId={previewClinicId}
-          clinicName={clinicName}
-          userEmail={user.email || ""}
-          initialTab={tab}
-        />
-      </Suspense>
-    </main>
-  );
-}
-</file>
-
-<file path="src/components/MeetingModal.tsx">
-"use client";
-
-import { useEffect, useRef } from "react";
-import { motion, AnimatePresence } from "framer-motion";
-import { X, Clock, User, Phone, MessageSquare } from "lucide-react";
-
-export interface Meeting {
-  id: number;
-  name: string;
-  type: string;
-  time: string;
-  status: string;
-  transcriptPreview?: string;
-  bookedAt?: string;
-}
-
-interface MeetingModalProps {
-  isOpen: boolean;
-  onClose: () => void;
-  meeting: Meeting | null;
-}
-
-function statusStyle(status: string) {
-  switch (status) {
-    case "Completed": return { bg: "var(--success-surface)", color: "var(--success-text)" };
-    case "Scheduled": return { bg: "var(--purple-surface)", color: "var(--purple-text)" };
-    case "Confirmed": return { bg: "var(--teal-surface)", color: "var(--teal-text)" };
-    default:          return { bg: "var(--warning-surface)", color: "var(--warning-text)" };
-  }
-}
-
-const fields = [
-  { icon: User,          labelKey: "Patient",  valueKey: "name" as const },
-  { icon: Phone,         labelKey: "Service",  valueKey: "type" as const },
-  { icon: Clock,         labelKey: "Time",     valueKey: "time" as const },
-];
-
-export default function MeetingModal({ isOpen, onClose, meeting }: MeetingModalProps) {
-  const closeRef = useRef<HTMLButtonElement>(null);
-  const panelRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    if (isOpen) { const t = setTimeout(() => closeRef.current?.focus(), 60); return () => clearTimeout(t); }
-  }, [isOpen]);
-
-  useEffect(() => {
-    if (!isOpen) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") { onClose(); return; }
-      if (e.key !== "Tab") return;
-      
-      const panel = panelRef.current; if (!panel) return;
-      const nodes = panel.querySelectorAll<HTMLElement>('button,[href],[tabindex]:not([tabindex="-1"])');
-      if (nodes.length === 0) return;
-      
-      const first = nodes[0]; const last = nodes[nodes.length - 1];
-      if (e.shiftKey) { if (document.activeElement === first) { e.preventDefault(); last.focus(); } }
-      else            { if (document.activeElement === last)  { e.preventDefault(); first.focus(); } }
-    };
-    document.addEventListener("keydown", onKey);
-    return () => document.removeEventListener("keydown", onKey);
-  }, [isOpen, onClose]);
-
-  if (!meeting) return null;
-  const titleId = `meeting-modal-${meeting.id}`;
-  const { bg: statusBg, color: statusColor } = statusStyle(meeting.status);
-
-  return (
-    <AnimatePresence>
-      {isOpen && (
-        <div className="fixed inset-0 z-[60] flex items-center justify-center p-4"
-          role="dialog" aria-modal="true" aria-labelledby={titleId}>
-          {/* Backdrop */}
-          <motion.div className="absolute inset-0"
-            style={{ background: "rgba(10,5,20,0.60)", backdropFilter: "blur(8px)" }}
-            initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}
-            transition={{ duration: 0.18 }} onClick={onClose} aria-hidden="true" />
-
-          {/* Card */}
-          <motion.div ref={panelRef}
-            className="relative w-full max-w-sm flex flex-col"
-            style={{ background: "var(--bg-card)", borderRadius: "1.5rem",
-              border: "1px solid var(--border-subtle)", boxShadow: "var(--shadow-xl)" }}
-            initial={{ scale: 0.94, opacity: 0, y: 16 }}
-            animate={{ scale: 1, opacity: 1, y: 0 }}
-            exit={{ scale: 0.94, opacity: 0, y: 16 }}
-            transition={{ type: "spring", stiffness: 360, damping: 26 }}>
-
-            {/* Header */}
-            <div className="flex items-center justify-between px-5 py-4"
-              style={{ borderBottom: "1px solid var(--border-subtle)" }}>
-              <div>
-                <h2 id={titleId} className="text-base font-bold" style={{ color: "var(--text-primary)" }}>
-                  Meeting Details
-                </h2>
-                <span className="badge mt-1 text-[10px]" style={{ background: statusBg, color: statusColor }}>
-                  {meeting.status}
-                </span>
-              </div>
-              <button ref={closeRef} type="button" onClick={onClose} aria-label="Close meeting details"
-                className="flex items-center justify-center w-8 h-8 rounded-full cursor-pointer transition-colors"
-                style={{ background: "var(--bg-sunken)", color: "var(--text-secondary)" }}>
-                <X size={15} aria-hidden="true" />
-              </button>
-            </div>
-
-            {/* Body */}
-            <div className="px-5 py-4 space-y-4 overflow-y-auto custom-scroll" style={{ maxHeight: "55vh" }}>
-              <dl className="space-y-3">
-                {fields.map(({ icon: Icon, labelKey, valueKey }) => (
-                  <div key={labelKey} className="flex items-start gap-3">
-                    <div className="w-8 h-8 rounded-xl flex items-center justify-center flex-shrink-0"
-                      style={{ background: "var(--teal-surface)" }}>
-                      <Icon size={14} style={{ color: "var(--teal)" }} aria-hidden="true" />
-                    </div>
-                    <div>
-                      <dt className="text-[10px] font-bold uppercase tracking-wider mb-0.5"
-                        style={{ color: "var(--text-muted)" }}>{labelKey}</dt>
-                      <dd className="text-sm font-semibold" style={{ color: "var(--text-primary)" }}>
-                        {meeting[valueKey]}
-                      </dd>
-                    </div>
-                  </div>
-                ))}
-              </dl>
-
-              {meeting.transcriptPreview && (
-                <div className="rounded-2xl p-4"
-                  style={{ background: "var(--bg-sunken)", border: "1px solid var(--border-subtle)" }}>
-                  <div className="flex items-center gap-2 mb-2">
-                    <MessageSquare size={12} style={{ color: "var(--teal)" }} aria-hidden="true" />
-                    <h4 className="text-[10px] font-bold uppercase tracking-wider"
-                      style={{ color: "var(--teal-text)" }}>AI Transcript Preview</h4>
-                  </div>
-                  <p className="text-xs italic leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-                    "{meeting.transcriptPreview}"
-                  </p>
-                </div>
-              )}
-            </div>
-
-            {/* Footer */}
-            <div className="px-5 pb-5 pt-2">
-              <button type="button" onClick={onClose}
-                className="w-full py-2.5 rounded-xl cursor-pointer font-semibold text-sm transition-colors"
-                style={{ background: "var(--teal-surface)", color: "var(--teal-text)" }}
-                onMouseOver={(e) => (e.currentTarget.style.background = "#48C4C6", e.currentTarget.style.color = "#fff")}
-                onMouseOut={(e) => (e.currentTarget.style.background = "var(--teal-surface)", e.currentTarget.style.color = "var(--teal-text)")}>
-                Close
-              </button>
-            </div>
-          </motion.div>
-        </div>
-      )}
-    </AnimatePresence>
   );
 }
 </file>
@@ -8695,6 +8675,103 @@ export default function RootLayout({
 }
 </file>
 
+<file path="src/app/page.tsx">
+import { redirect } from "next/navigation";
+import { Suspense } from "react";
+import { createClient } from "@/lib/supabase/server";
+import { verifyAdminStatus } from "@/lib/auth/admin";
+import DashboardHome from "@/components/DashboardHome";
+import type { SubscriptionStatus } from "@/types/database";
+
+export const metadata = {
+  title: "Client Dashboard | Pyrexx AI",
+  description: "Monitor live call activity, bookings, and AI receptionist performance.",
+};
+
+interface PageProps {
+  searchParams: Promise<{ [key: string]: string | string[] | undefined }>;
+}
+
+export default async function HomePage({ searchParams }: PageProps) {
+  const params = await searchParams;
+  const previewClinicId = typeof params.previewClinicId === "string" ? params.previewClinicId : undefined;
+  const tab = typeof params.tab === "string" ? params.tab : "dashboard";
+
+  const supabase = await createClient();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+
+  if (!user) {
+    redirect("/login");
+  }
+
+  const isAdmin = await verifyAdminStatus(user);
+
+  // If an Admin visits `/` without inspecting a clinic, redirect to Command Center
+  if (isAdmin && !previewClinicId) {
+    redirect("/admin");
+  }
+
+  let clinicId: string | undefined = undefined;
+  let clinicName: string | undefined = undefined;
+  let subscriptionStatus: SubscriptionStatus | null = null;
+  let isInspectionMode = false;
+
+  if (isAdmin && previewClinicId) {
+    // Admin is actively inspecting a tenant dashboard
+    isInspectionMode = true;
+    clinicId = previewClinicId;
+
+    const { data: inspectedClinic } = await supabase
+      .from("clinics")
+      .select("name, subscription_status")
+      .eq("id", previewClinicId)
+      .single();
+
+    clinicName = inspectedClinic?.name || "Inspected Clinic";
+    subscriptionStatus = inspectedClinic?.subscription_status || null;
+  } else {
+    // Standard clinic user (owner/staff): look up their assigned clinic_id
+    const { data: profile } = await supabase
+      .from("profiles")
+      .select("clinic_id, role, full_name")
+      .eq("id", user.id)
+      .single();
+
+    if (profile?.clinic_id) {
+      clinicId = profile.clinic_id;
+
+      const { data: clinic } = await supabase
+        .from("clinics")
+        .select("name, subscription_status")
+        .eq("id", profile.clinic_id)
+        .single();
+
+      clinicName = clinic?.name || profile.full_name || "My Clinic";
+      subscriptionStatus = clinic?.subscription_status || null;
+    }
+  }
+
+  return (
+    <main className="relative min-h-screen">
+      <Suspense fallback={null}>
+        <DashboardHome
+          initialClinicId={clinicId}
+          isAdmin={isAdmin}
+          isInspectionMode={isInspectionMode}
+          previewClinicId={previewClinicId}
+          clinicName={clinicName}
+          userEmail={user.email || ""}
+          initialTab={tab}
+          subscriptionStatus={subscriptionStatus}
+        />
+      </Suspense>
+    </main>
+  );
+}
+</file>
+
 <file path="src/components/DonutChart.tsx">
 "use client";
 
@@ -8790,6 +8867,232 @@ export default function DonutChart({ title, value, subtitle, percentage, trend }
         </div>
       )}
     </div>
+  );
+}
+</file>
+
+<file path="src/components/MeetingModal.tsx">
+"use client";
+
+import { useEffect, useRef } from "react";
+import { motion, AnimatePresence } from "framer-motion";
+import { X, Clock, User, Phone, MessageSquare } from "lucide-react";
+
+export interface Meeting {
+  id: number | string;
+  name: string;
+  type: string;
+  time: string;
+  status: string;
+  transcriptPreview?: string;
+  bookedAt?: string;
+}
+
+interface MeetingModalProps {
+  isOpen: boolean;
+  onClose: () => void;
+  meeting: Meeting | null;
+}
+
+function statusStyle(status: string) {
+  switch (status) {
+    case "Completed":
+      return { bg: "var(--success-surface)", color: "var(--success-text)" };
+    case "Scheduled":
+      return { bg: "var(--purple-surface)", color: "var(--purple-text)" };
+    case "Confirmed":
+      return { bg: "var(--teal-surface)", color: "var(--teal-text)" };
+    default:
+      return { bg: "var(--warning-surface)", color: "var(--warning-text)" };
+  }
+}
+
+const fields = [
+  { icon: User, labelKey: "Patient", valueKey: "name" as const },
+  { icon: Phone, labelKey: "Service", valueKey: "type" as const },
+  { icon: Clock, labelKey: "Time", valueKey: "time" as const },
+];
+
+export default function MeetingModal({ isOpen, onClose, meeting }: MeetingModalProps) {
+  const closeRef = useRef<HTMLButtonElement>(null);
+  const panelRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (isOpen) {
+      const t = setTimeout(() => closeRef.current?.focus(), 60);
+      return () => clearTimeout(t);
+    }
+  }, [isOpen]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        onClose();
+        return;
+      }
+      if (e.key !== "Tab") return;
+
+      const panel = panelRef.current;
+      if (!panel) return;
+      const nodes = panel.querySelectorAll<HTMLElement>(
+        'button,[href],[tabindex]:not([tabindex="-1"])'
+      );
+      if (nodes.length === 0) return;
+
+      const first = nodes[0];
+      const last = nodes[nodes.length - 1];
+      if (e.shiftKey) {
+        if (document.activeElement === first) {
+          e.preventDefault();
+          last.focus();
+        }
+      } else {
+        if (document.activeElement === last) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [isOpen, onClose]);
+
+  if (!meeting) return null;
+  const titleId = `meeting-modal-${meeting.id}`;
+  const { bg: statusBg, color: statusColor } = statusStyle(meeting.status);
+
+  return (
+    <AnimatePresence>
+      {isOpen && (
+        <div
+          className="fixed inset-0 z-[60] flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby={titleId}
+        >
+          {/* Backdrop */}
+          <motion.div
+            className="absolute inset-0"
+            style={{ background: "rgba(10,5,20,0.60)", backdropFilter: "blur(8px)" }}
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.18 }}
+            onClick={onClose}
+            aria-hidden="true"
+          />
+
+          {/* Card */}
+          <motion.div
+            ref={panelRef}
+            className="relative w-full max-w-sm flex flex-col"
+            style={{
+              background: "var(--bg-card)",
+              borderRadius: "1.5rem",
+              border: "1px solid var(--border-subtle)",
+              boxShadow: "var(--shadow-xl)",
+            }}
+            initial={{ scale: 0.94, opacity: 0, y: 16 }}
+            animate={{ scale: 1, opacity: 1, y: 0 }}
+            exit={{ scale: 0.94, opacity: 0, y: 16 }}
+            transition={{ type: "spring", stiffness: 360, damping: 26 }}
+          >
+            {/* Header */}
+            <div
+              className="flex items-center justify-between px-5 py-4"
+              style={{ borderBottom: "1px solid var(--border-subtle)" }}
+            >
+              <div>
+                <h2 id={titleId} className="text-base font-bold" style={{ color: "var(--text-primary)" }}>
+                  Meeting Details
+                </h2>
+                <span className="badge mt-1 text-[10px]" style={{ background: statusBg, color: statusColor }}>
+                  {meeting.status}
+                </span>
+              </div>
+              <button
+                ref={closeRef}
+                type="button"
+                onClick={onClose}
+                aria-label="Close meeting details"
+                className="flex items-center justify-center w-8 h-8 rounded-full cursor-pointer transition-colors"
+                style={{ background: "var(--bg-sunken)", color: "var(--text-secondary)" }}
+              >
+                <X size={15} aria-hidden="true" />
+              </button>
+            </div>
+
+            {/* Body */}
+            <div className="px-5 py-4 space-y-4 overflow-y-auto custom-scroll" style={{ maxHeight: "55vh" }}>
+              <dl className="space-y-3">
+                {fields.map(({ icon: Icon, labelKey, valueKey }) => (
+                  <div key={labelKey} className="flex items-start gap-3">
+                    <div
+                      className="w-8 h-8 rounded-xl flex items-center justify-center flex-shrink-0"
+                      style={{ background: "var(--teal-surface)" }}
+                    >
+                      <Icon size={14} style={{ color: "var(--teal)" }} aria-hidden="true" />
+                    </div>
+                    <div>
+                      <dt
+                        className="text-[10px] font-bold uppercase tracking-wider mb-0.5"
+                        style={{ color: "var(--text-muted)" }}
+                      >
+                        {labelKey}
+                      </dt>
+                      <dd className="text-sm font-semibold" style={{ color: "var(--text-primary)" }}>
+                        {meeting[valueKey]}
+                      </dd>
+                    </div>
+                  </div>
+                ))}
+              </dl>
+
+              {meeting.transcriptPreview && (
+                <div
+                  className="rounded-2xl p-4"
+                  style={{ background: "var(--bg-sunken)", border: "1px solid var(--border-subtle)" }}
+                >
+                  <div className="flex items-center gap-2 mb-2">
+                    <MessageSquare size={12} style={{ color: "var(--teal)" }} aria-hidden="true" />
+                    <h4
+                      className="text-[10px] font-bold uppercase tracking-wider"
+                      style={{ color: "var(--teal-text)" }}
+                    >
+                      AI Transcript Preview
+                    </h4>
+                  </div>
+                  <p className="text-xs italic leading-relaxed" style={{ color: "var(--text-secondary)" }}>
+                    "{meeting.transcriptPreview}"
+                  </p>
+                </div>
+              )}
+            </div>
+
+            {/* Footer */}
+            <div className="px-5 pb-5 pt-2">
+              <button
+                type="button"
+                onClick={onClose}
+                className="w-full py-2.5 rounded-xl cursor-pointer font-semibold text-sm transition-colors"
+                style={{ background: "var(--teal-surface)", color: "var(--teal-text)" }}
+                onMouseOver={(e) => {
+                  e.currentTarget.style.background = "#48C4C6";
+                  e.currentTarget.style.color = "#fff";
+                }}
+                onMouseOut={(e) => {
+                  e.currentTarget.style.background = "var(--teal-surface)";
+                  e.currentTarget.style.color = "var(--teal-text)";
+                }}
+              >
+                Close
+              </button>
+            </div>
+          </motion.div>
+        </div>
+      )}
+    </AnimatePresence>
   );
 }
 </file>
@@ -8982,7 +9285,7 @@ import { motion, AnimatePresence, type Variants } from "framer-motion";
 import {
   LayoutDashboard, BarChart3, ChevronRight, CalendarCheck, Sparkles,
   CheckCircle2, Clock, AlertCircle, CalendarClock, TrendingUp, Zap, UserCircle2,
-  Eye, ArrowLeft, Loader2, Inbox
+  Eye, ArrowLeft, Loader2, Inbox, AlertTriangle, CreditCard
 } from "lucide-react";
 import DonutChart from "./DonutChart";
 import MeetingModal, { Meeting } from "./MeetingModal";
@@ -8993,6 +9296,7 @@ import ProfilePanel from "./ProfilePanel";
 import { createClient } from "@/lib/supabase/client";
 import ThemeToggle from "./ui/ThemeToggle";
 import type { DashboardMetrics, OutcomeCounts, ServiceBreakdownEntry } from "@/lib/dashboard/metrics";
+import type { SubscriptionStatus } from "@/types/database";
 
 const containerV: Variants = {
   hidden: { opacity: 0 },
@@ -9002,25 +9306,6 @@ const itemV: Variants = {
   hidden: { opacity: 0, y: 8 },
   show: { opacity: 1, y: 0, transition: { type: "spring", stiffness: 320, damping: 28 } },
 };
-
-/*
- * REAL DATA NOTE:
- * This component previously seeded `recentCalls` / `recentlyBooked`
- * / `upcomingBookings` from hardcoded mock arrays ("Sarah Jenkins,
- * Botox Consult", etc.) and NEVER called the real
- * /api/dashboard/summary or /api/dashboard/metrics endpoints — both
- * already existed and were fully authenticated/authorized, they
- * were just never wired up. Every clinic saw the exact same fake
- * dashboard regardless of their actual call activity. The only
- * "live" mechanism was the Supabase Realtime subscription below,
- * which prepended new rows onto the mock seed data.
- *
- * Fixed by fetching both endpoints on mount (and whenever the
- * clinic changes), with loading/empty states, and by wiring the
- * DonutChart trio / InsightsCard / OutcomesCard to
- * /api/dashboard/metrics's real aggregates instead of static
- * numbers.
- */
 
 const EMPTY_METRICS: DashboardMetrics = {
   range: "7D",
@@ -9053,6 +9338,19 @@ function statusStyle(status: string) {
     case "Confirmed": return { bg: "var(--teal-surface)",    color: "var(--teal-text)",    Icon: CheckCircle2 };
     default:          return { bg: "var(--warning-surface)", color: "var(--warning-text)", Icon: AlertCircle };
   }
+}
+
+function upsertMeeting(list: Meeting[], incoming: Meeting): Meeting[] {
+  const existingIndex = list.findIndex(
+    (m) => String(m.id) === String(incoming.id) || (m.name === incoming.name && m.time === incoming.time)
+  );
+
+  if (existingIndex >= 0) {
+    const updated = [...list];
+    updated[existingIndex] = { ...updated[existingIndex], ...incoming };
+    return updated;
+  }
+  return [incoming, ...list];
 }
 
 function MeetingRow({ meeting, onSelect }: { meeting: Meeting; onSelect: (m: Meeting) => void }) {
@@ -9139,7 +9437,7 @@ function InsightsCard({ serviceBreakdown, loading }: { serviceBreakdown: Service
         <EmptyRow label="No calls yet this week" />
       ) : (
         <>
-          <div className="flex h-2 rounded-full overflow-hidden gap-0.5" role="img">
+          <div className="flex h-2 rounded-full overflow-hidden gap-0.5" role="img" aria-label="Call intents breakdown bar">
             {intents.map((i) => (
               <div key={i.label} className="rounded-full" style={{ width: `${i.pct}%`, background: i.color }} />
             ))}
@@ -9317,6 +9615,7 @@ export interface DashboardHomeProps {
   clinicName?: string;
   userEmail?: string;
   initialTab?: string;
+  subscriptionStatus?: SubscriptionStatus | null;
 }
 
 export default function DashboardHome({
@@ -9327,6 +9626,7 @@ export default function DashboardHome({
   clinicName,
   userEmail,
   initialTab = "dashboard",
+  subscriptionStatus = null,
 }: DashboardHomeProps) {
   const router = useRouter();
   const pathname = usePathname();
@@ -9344,6 +9644,7 @@ export default function DashboardHome({
 
   const [metrics, setMetrics] = useState<DashboardMetrics>(EMPTY_METRICS);
   const [loadingMetrics, setLoadingMetrics] = useState(true);
+  const [openingBilling, setOpeningBilling] = useState(false);
 
   const tabPanelId = useId();
 
@@ -9408,29 +9709,33 @@ export default function DashboardHome({
         },
         (payload) => {
           const row = payload.new as any;
-          if (!row) return;
+          if (!row || !row.id) return;
 
-          const newMeeting: Meeting = {
-            id: Date.now(),
+          const incomingMeeting: Meeting = {
+            id: row.id,
             name: row.patient_name || "Unknown Caller",
             type: row.service_type || "General Inquiry",
-            time: "Just now",
+            time: row.booking_time
+              ? new Date(row.booking_time).toLocaleString("en-US", {
+                  weekday: "short",
+                  hour: "numeric",
+                  minute: "2-digit",
+                })
+              : "Just now",
             status: row.status || "Completed",
             transcriptPreview: row.transcript_preview || undefined,
             bookedAt: row.outcome === "booked" ? "just now" : undefined,
           };
 
-          setRecentCalls((prev) => [newMeeting, ...prev]);
+          setRecentCalls((prev) => upsertMeeting(prev, incomingMeeting));
+
           if (row.outcome === "booked") {
-            setRecentlyBooked((prev) => [newMeeting, ...prev]);
+            setRecentlyBooked((prev) => upsertMeeting(prev, incomingMeeting));
           }
-          // Note: this only appends to the two list cards in real
-          // time. The KPI/trend numbers from /api/dashboard/metrics
-          // don't recompute live — they refresh on next mount/tab
-          // switch. Re-aggregating client-side on every realtime
-          // event would need the raw record set kept in sync here
-          // too; deferred as a follow-up rather than scope-creeping
-          // this fix.
+
+          if (row.booking_time && new Date(row.booking_time) >= new Date()) {
+            setUpcomingBookings((prev) => upsertMeeting(prev, incomingMeeting));
+          }
         }
       )
       .subscribe();
@@ -9447,7 +9752,26 @@ export default function DashboardHome({
     router.replace(`${pathname}?${params.toString()}`, { scroll: false });
   };
 
+  async function handleActivateSubscription() {
+    if (!initialClinicId) return;
+    setOpeningBilling(true);
+    try {
+      const res = await fetch("/api/billing/checkout", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ clinicId: initialClinicId }),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || "Could not generate payment link");
+      window.location.href = json.checkoutUrl;
+    } catch (err: any) {
+      alert(err.message || "Failed to initialize payment.");
+      setOpeningBilling(false);
+    }
+  }
+
   const isDark = mounted && resolvedTheme === "dark";
+  const isUnsubscribed = initialClinicId && !isAdmin && subscriptionStatus !== "active";
 
   return (
     <div className="min-h-screen font-sans dashboard-bg flex flex-col">
@@ -9523,6 +9847,45 @@ export default function DashboardHome({
 
       {/* Main Workspace */}
       <main id={`${tabPanelId}-panel`} className="flex-1 px-4 md:px-8 max-w-7xl mx-auto w-full pt-5 pb-28 lg:pb-12">
+        {/* Inactive Subscription Warning Banner */}
+        {isUnsubscribed && (
+          <motion.div
+            initial={{ opacity: 0, y: -8 }}
+            animate={{ opacity: 1, y: 0 }}
+            className="mb-5 p-4 rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-sm"
+            style={{
+              background: "var(--warning-surface)",
+              border: "1.5px solid rgba(217, 119, 6, 0.35)",
+              color: "var(--warning-text)",
+            }}
+          >
+            <div className="flex items-start sm:items-center gap-3">
+              <div
+                className="w-10 h-10 rounded-xl flex items-center justify-center flex-shrink-0"
+                style={{ background: "rgba(217, 119, 6, 0.15)" }}
+              >
+                <AlertTriangle size={20} style={{ color: "var(--warning-text)" }} aria-hidden="true" />
+              </div>
+              <div>
+                <p className="text-sm font-bold">Subscription Inactive — AI Receptionist Paused</p>
+                <p className="text-xs opacity-90 mt-0.5 leading-relaxed">
+                  Your account is ready, but your plan is not yet active. Set up billing now to deploy your receptionist and answer patient calls.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={handleActivateSubscription}
+              disabled={openingBilling}
+              className="flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold transition-all cursor-pointer flex-shrink-0 shadow-sm disabled:opacity-60"
+              style={{ background: "var(--warning-text)", color: "#fff" }}
+            >
+              {openingBilling ? <Loader2 size={13} className="animate-spin" /> : <CreditCard size={13} />}
+              {openingBilling ? "Opening checkout…" : "Activate Subscription"}
+            </button>
+          </motion.div>
+        )}
+
         <AnimatePresence mode="wait">
           <motion.div key={activeTab} variants={containerV} initial="hidden" animate="show" exit={{ opacity: 0, transition: { duration: 0.1 } }}>
             {activeTab === "dashboard" ? (
@@ -9550,7 +9913,7 @@ export default function DashboardHome({
         </AnimatePresence>
       </main>
 
-      {/* Floating Bottom Nav (Mobile/Tablet display only) */}
+      {/* Floating Bottom Nav (Mobile display) */}
       <motion.nav
         className="lg:hidden fixed bottom-5 left-1/2 -translate-x-1/2 z-40 flex items-center p-1.5 gap-1"
         style={{

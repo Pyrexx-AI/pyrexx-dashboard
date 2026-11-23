@@ -1,28 +1,17 @@
 /**
  * GET /api/clinic/export-data?clinicId=...
  * ───────────────────────────────────────────────────────────────
- * Real CSV export of a clinic's call records. Backs ProfilePanel.tsx's
- * "Export Data" button.
- *
- * SECURITY: Includes protection against Spreadsheet Formula Injection
- * (CWE-1236 / CSV Injection) by prefixing leading arithmetic and formula
- * operators with a single apostrophe.
- *
- * Auth pattern matches /api/dashboard/summary: caller must be an
- * admin, or the owner/staff of the requested clinic.
+ * Exports real call records fetched directly from Retell's HIPAA-BAA
+ * API with CWE-1236 Spreadsheet Formula Injection neutralization.
  */
 import { NextRequest, NextResponse } from "next/server";
-import { createClient } from "@/lib/supabase/server";
-import { callRecordStore } from "@/lib/retell/store";
+import { createClient, createAdminClient } from "@/lib/supabase/server";
+import { fetchClinicCallsFromRetell } from "@/lib/retell/retell-api";
 
-/**
- * Escapes CSV special characters and neutralizes Spreadsheet Formula Injection.
- */
 function csvEscape(value: string | number | null | undefined): string {
   if (value === null || value === undefined) return "";
   let str = String(value);
 
-  // Neutralize CSV Formula Injection: prefix cells starting with =, +, -, @, \t, \r with '
   if (/^[=+\-@\t\r]/.test(str)) {
     str = `'${str}`;
   }
@@ -35,7 +24,9 @@ function csvEscape(value: string | number | null | undefined): string {
 
 export async function GET(req: NextRequest) {
   const supabase = await createClient();
-  const { data: { user } } = await supabase.auth.getUser();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
 
   if (!user) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
@@ -62,13 +53,20 @@ export async function GET(req: NextRequest) {
     );
   }
 
-  // Covers records up to one year back to keep response sizes bounded
+  const adminSupabase = createAdminClient();
+  const { data: clinic } = await adminSupabase
+    .from("clinics")
+    .select("agent_id")
+    .eq("id", clinicId)
+    .maybeSingle();
+
   const since = new Date(Date.now() - 365 * 86_400_000).toISOString();
-  const records = await callRecordStore.getCallRecordsInRange(
-    clinicId,
-    since,
-    new Date().toISOString()
-  );
+  const records = await fetchClinicCallsFromRetell(clinic?.agent_id, {
+    sinceISO: since,
+    untilISO: new Date().toISOString(),
+    limit: 500,
+    maxPages: 5,
+  });
 
   const header = [
     "Started At",

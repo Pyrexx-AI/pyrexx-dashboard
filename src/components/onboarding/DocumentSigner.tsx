@@ -9,29 +9,33 @@ interface DocumentSignerProps {
   onSignerNameChange: (name: string) => void;
   allSigned: boolean;
   onAllSignedChange: (signed: boolean) => void;
-  /**
-   * Fired once, right after the active documents are fetched, with
-   * the exact list (including each document's real `.version`) that
-   * was shown to the signer. OnboardingWizard uses this to build the
-   * `signedDocuments` payload sent to /api/onboarding/start — it
-   * previously had no access to this list at all and hardcoded both
-   * the document-type list AND a "PLACEHOLDER-v0" version string,
-   * so `signed_agreements.document_version` never reflected what was
-   * actually shown/signed.
-   */
   onDocumentsLoaded: (docs: LegalDocument[]) => void;
+}
+
+function escapeHtml(input: string): string {
+  return input
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 }
 
 function renderMarkdown(md: string): string {
   return md
     .split("\n")
-    .map((line) => {
-      const trimmed = line.trim();
-      if (trimmed.startsWith("# ")) return `<h2 class="text-base font-bold mb-2 text-teal-600 dark:text-teal-400">${trimmed.slice(2)}</h2>`;
-      if (trimmed.startsWith("## ")) return `<h3 class="text-sm font-bold mt-3 mb-1 text-gray-900 dark:text-white">${trimmed.slice(3)}</h3>`;
-      if (trimmed.startsWith("### ")) return `<h4 class="text-xs font-bold mt-2 mb-1 text-gray-800 dark:text-gray-200">${trimmed.slice(4)}</h4>`;
-      if (trimmed.startsWith("- ") || trimmed.startsWith("* ")) return `<li class="text-xs leading-relaxed ml-4 list-disc mb-1">${trimmed.slice(2)}</li>`;
-      if (trimmed === "---" || trimmed === "***") return `<hr class="my-3 border-gray-200 dark:border-gray-800"/>`;
+    .map((rawLine) => {
+      const trimmed = escapeHtml(rawLine.trim());
+      if (trimmed.startsWith("# "))
+        return `<h2 class="text-base font-bold mb-2 text-teal-600 dark:text-teal-400">${trimmed.slice(2)}</h2>`;
+      if (trimmed.startsWith("## "))
+        return `<h3 class="text-sm font-bold mt-3 mb-1 text-gray-900 dark:text-white">${trimmed.slice(3)}</h3>`;
+      if (trimmed.startsWith("### "))
+        return `<h4 class="text-xs font-bold mt-2 mb-1 text-gray-800 dark:text-gray-200">${trimmed.slice(4)}</h4>`;
+      if (trimmed.startsWith("- ") || trimmed.startsWith("* "))
+        return `<li class="text-xs leading-relaxed ml-4 list-disc mb-1">${trimmed.slice(2)}</li>`;
+      if (trimmed === "---" || trimmed === "***")
+        return `<hr class="my-3 border-gray-200 dark:border-gray-800"/>`;
       if (trimmed === "") return "<br/>";
 
       const bolded = trimmed.replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>");
@@ -45,23 +49,28 @@ function DocumentCard({ doc, onAcknowledged }: { doc: LegalDocument; onAcknowled
   const [reachedBottom, setReachedBottom] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
 
-  const handleScroll = useCallback(() => {
-    const el = scrollRef.current;
-    if (!el) return;
-    const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 12;
-    if (atBottom && !reachedBottom) {
+  const acknowledge = useCallback(() => {
+    if (!reachedBottom) {
       setReachedBottom(true);
       onAcknowledged();
     }
   }, [reachedBottom, onAcknowledged]);
 
-  const handleManualAcknowledge = (e: React.MouseEvent) => {
-    e.stopPropagation();
-    if (!reachedBottom) {
-      setReachedBottom(true);
-      onAcknowledged();
+  const handleScroll = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    if (el.scrollHeight - el.scrollTop - el.clientHeight < 16) {
+      acknowledge();
     }
-  };
+  }, [acknowledge]);
+
+  useEffect(() => {
+    if (!expanded || reachedBottom) return;
+    const el = scrollRef.current;
+    if (el && el.scrollHeight <= el.clientHeight + 8) {
+      acknowledge();
+    }
+  }, [expanded, reachedBottom, acknowledge]);
 
   return (
     <div className="rounded-2xl overflow-hidden" style={{ border: "1px solid var(--border-subtle)" }}>
@@ -73,42 +82,74 @@ function DocumentCard({ doc, onAcknowledged }: { doc: LegalDocument; onAcknowled
         aria-expanded={expanded}
       >
         <div className="flex items-center gap-2.5 min-w-0">
-          <button 
-            type="button"
-            onClick={handleManualAcknowledge}
-            title="Click to acknowledge"
-            className="w-7 h-7 rounded-xl flex items-center justify-center flex-shrink-0 cursor-pointer transition-colors"
-            style={{ 
+          <span
+            className="w-7 h-7 rounded-xl flex items-center justify-center flex-shrink-0 transition-colors"
+            style={{
               background: reachedBottom ? "var(--success-surface)" : "var(--bg-card)",
-              border: reachedBottom ? "none" : "1px solid var(--border-subtle)" 
+              border: reachedBottom ? "none" : "1px solid var(--border-subtle)",
             }}
+            aria-hidden="true"
           >
-            {reachedBottom
-              ? <CheckCircle2 size={14} style={{ color: "var(--success-text)" }} aria-hidden="true" />
-              : <FileText size={14} style={{ color: "var(--text-muted)" }} aria-hidden="true" />}
-          </button>
-          
+            {reachedBottom ? (
+              <CheckCircle2 size={14} style={{ color: "var(--success-text)" }} />
+            ) : (
+              <FileText size={14} style={{ color: "var(--text-muted)" }} />
+            )}
+          </span>
+
           <div className="flex items-center gap-2 min-w-0">
-            <span className="text-sm font-semibold truncate" style={{ color: "var(--text-primary)" }}>{doc.title}</span>
-            <span className="text-[10px] px-1.5 py-0.5 rounded font-mono" style={{ background: "var(--bg-card)", color: "var(--text-muted)" }}>{doc.version}</span>
+            <span className="text-sm font-semibold truncate" style={{ color: "var(--text-primary)" }}>
+              {doc.title}
+            </span>
+            <span
+              className="text-[10px] px-1.5 py-0.5 rounded font-mono"
+              style={{ background: "var(--bg-card)", color: "var(--text-muted)" }}
+            >
+              {doc.version}
+            </span>
           </div>
         </div>
-        <ChevronDown size={15} style={{ color: "var(--text-muted)", transform: expanded ? "rotate(180deg)" : "none", transition: "transform 0.2s" }} aria-hidden="true" />
+        <ChevronDown
+          size={15}
+          style={{
+            color: "var(--text-muted)",
+            transform: expanded ? "rotate(180deg)" : "none",
+            transition: "transform 0.2s",
+          }}
+          aria-hidden="true"
+        />
       </button>
 
       {expanded && (
-        <div
-          ref={scrollRef}
-          onScroll={handleScroll}
-          className="px-4 py-3 overflow-y-auto custom-scroll"
-          style={{ maxHeight: 220, background: "var(--bg-card)" }}
-          dangerouslySetInnerHTML={{ __html: renderMarkdown(doc.content) }}
-        />
+        <div style={{ background: "var(--bg-card)" }}>
+          <div
+            ref={scrollRef}
+            onScroll={handleScroll}
+            className="px-4 py-3 overflow-y-auto custom-scroll"
+            style={{ maxHeight: 220 }}
+            dangerouslySetInnerHTML={{ __html: renderMarkdown(doc.content) }}
+          />
+          {!reachedBottom && (
+            <div className="px-4 py-2 border-t flex items-center justify-between gap-2" style={{ borderColor: "var(--border-subtle)" }}>
+              <span className="text-[10px]" style={{ color: "var(--text-muted)" }}>
+                Scroll to the bottom to confirm review
+              </span>
+              <button
+                type="button"
+                onClick={acknowledge}
+                className="text-[11px] font-semibold px-2.5 py-1 rounded-lg cursor-pointer"
+                style={{ background: "var(--teal-surface)", color: "var(--teal-text)" }}
+              >
+                Mark as Reviewed
+              </button>
+            </div>
+          )}
+        </div>
       )}
 
-      {!reachedBottom && (
+      {!expanded && !reachedBottom && (
         <p className="text-[10px] px-4 py-2" style={{ color: "var(--text-muted)", background: "var(--bg-card)" }}>
-          {expanded ? "Scroll to the bottom or tap the document icon to acknowledge." : "Tap to review or tap the document icon to acknowledge directly."}
+          Tap to open and review this agreement before signing.
         </p>
       )}
     </div>
@@ -116,7 +157,11 @@ function DocumentCard({ doc, onAcknowledged }: { doc: LegalDocument; onAcknowled
 }
 
 export default function DocumentSigner({
-  signerName, onSignerNameChange, allSigned, onAllSignedChange, onDocumentsLoaded,
+  signerName,
+  onSignerNameChange,
+  allSigned,
+  onAllSignedChange,
+  onDocumentsLoaded,
 }: DocumentSignerProps) {
   const [documents, setDocuments] = useState<LegalDocument[]>([]);
   const [loadingDocs, setLoadingDocs] = useState(true);
@@ -131,9 +176,6 @@ export default function DocumentSigner({
       setLoadingDocs(false);
     }
     loadDocs();
-    // Only ever needs to run once on mount — onDocumentsLoaded is a
-    // stable callback from the parent (see OnboardingWizard's useCallback-free
-    // but effectively-static setLegalDocuments setter usage).
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -163,9 +205,12 @@ export default function DocumentSigner({
 
   return (
     <div className="flex flex-col gap-3">
-      <div className="flex items-start gap-2 px-3 py-2.5 rounded-xl text-[11px]" style={{ background: "var(--warning-surface)", color: "var(--warning-text)" }}>
+      <div
+        className="flex items-start gap-2 px-3 py-2.5 rounded-xl text-[11px]"
+        style={{ background: "var(--warning-surface)", color: "var(--warning-text)" }}
+      >
         <AlertTriangle size={13} className="flex-shrink-0 mt-0.5" aria-hidden="true" />
-        <span>Review each document below — you must acknowledge all of them before you can continue.</span>
+        <span>Open and review each agreement below before entering your electronic signature.</span>
       </div>
 
       {documents.map((doc) => (
@@ -182,15 +227,22 @@ export default function DocumentSigner({
           onChange={(e) => handleNameChange(e.target.value)}
           placeholder="Jane A. Doe"
           className="w-full px-3 py-2.5 rounded-xl text-sm outline-none transition-colors"
-          style={{ background: "var(--bg-sunken)", border: "1px solid var(--border-subtle)", color: "var(--text-primary)" }}
+          style={{
+            background: "var(--bg-sunken)",
+            border: "1px solid var(--border-subtle)",
+            color: "var(--text-primary)",
+          }}
         />
         <p className="text-[10px] mt-1.5" style={{ color: "var(--text-muted)" }}>
-          By typing your name above, you're electronically signing all {documents.length} documents reviewed above, dated to today.
+          By typing your name above, you are electronically signing all {documents.length} agreements reviewed above as of today.
         </p>
       </div>
 
       {allSigned && (
-        <div className="flex items-center gap-2 px-3 py-2 rounded-xl text-xs font-semibold" style={{ background: "var(--success-surface)", color: "var(--success-text)" }}>
+        <div
+          className="flex items-center gap-2 px-3 py-2 rounded-xl text-xs font-semibold"
+          style={{ background: "var(--success-surface)", color: "var(--success-text)" }}
+        >
           <CheckCircle2 size={13} aria-hidden="true" /> All documents reviewed and signed
         </div>
       )}

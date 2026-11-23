@@ -62,19 +62,6 @@ function statusStyle(status: string) {
   }
 }
 
-function upsertMeeting(list: Meeting[], incoming: Meeting): Meeting[] {
-  const existingIndex = list.findIndex(
-    (m) => String(m.id) === String(incoming.id) || (m.name === incoming.name && m.time === incoming.time)
-  );
-
-  if (existingIndex >= 0) {
-    const updated = [...list];
-    updated[existingIndex] = { ...updated[existingIndex], ...incoming };
-    return updated;
-  }
-  return [incoming, ...list];
-}
-
 function MeetingRow({ meeting, onSelect }: { meeting: Meeting; onSelect: (m: Meeting) => void }) {
   const { bg, color, Icon } = statusStyle(meeting.status);
   return (
@@ -276,7 +263,6 @@ function DashboardPanel({
 
   return (
     <div className="grid grid-cols-1 xl:grid-cols-12 gap-5">
-      {/* Main Stage (8 Cols on Desktop) */}
       <div className="xl:col-span-8 flex flex-col gap-5">
         <motion.div variants={itemV} className="grid grid-cols-3 gap-3 md:gap-4">
           <DonutChart
@@ -310,7 +296,6 @@ function DashboardPanel({
         <InsightsCard serviceBreakdown={metrics.serviceBreakdown} loading={loadingMetrics} />
       </div>
 
-      {/* Command Rail (4 Cols on Desktop) */}
       <div className="xl:col-span-4 flex flex-col gap-5">
         <ListCard title="Upcoming" icon={CalendarClock} iconBg="var(--info-surface)" iconColor="var(--info-text)" meetings={upcomingBookings} loading={loadingSummary} emptyLabel="No upcoming appointments" onSelectMeeting={onSelectMeeting} onViewAll={() => setOpenList("upcoming")} />
         <OutcomesCard outcomes={metrics.outcomes} loading={loadingMetrics} />
@@ -418,46 +403,22 @@ export default function DashboardHome({
     fetchSummary(initialClinicId);
     fetchMetrics(initialClinicId);
 
+    // Zero-PHI Realtime Sync: listens to non-PHI `clinics` heartbeat updates
+    // triggered by `/api/webhooks/retell` and pulls fresh calls directly from Retell.
     const supabase = createClient();
     const channel = supabase
-      .channel(`public:call_records:${initialClinicId}`)
+      .channel(`clinic_heartbeat:${initialClinicId}`)
       .on(
         "postgres_changes",
         {
-          event: "*",
+          event: "UPDATE",
           schema: "public",
-          table: "call_records",
-          filter: `clinic_id=eq.${initialClinicId}`,
+          table: "clinics",
+          filter: `id=eq.${initialClinicId}`,
         },
-        (payload) => {
-          const row = payload.new as any;
-          if (!row || !row.id) return;
-
-          const incomingMeeting: Meeting = {
-            id: row.id,
-            name: row.patient_name || "Unknown Caller",
-            type: row.service_type || "General Inquiry",
-            time: row.booking_time
-              ? new Date(row.booking_time).toLocaleString("en-US", {
-                  weekday: "short",
-                  hour: "numeric",
-                  minute: "2-digit",
-                })
-              : "Just now",
-            status: row.status || "Completed",
-            transcriptPreview: row.transcript_preview || undefined,
-            bookedAt: row.outcome === "booked" ? "just now" : undefined,
-          };
-
-          setRecentCalls((prev) => upsertMeeting(prev, incomingMeeting));
-
-          if (row.outcome === "booked") {
-            setRecentlyBooked((prev) => upsertMeeting(prev, incomingMeeting));
-          }
-
-          if (row.booking_time && new Date(row.booking_time) >= new Date()) {
-            setUpcomingBookings((prev) => upsertMeeting(prev, incomingMeeting));
-          }
+        () => {
+          fetchSummary(initialClinicId);
+          fetchMetrics(initialClinicId);
         }
       )
       .subscribe();
@@ -497,7 +458,6 @@ export default function DashboardHome({
 
   return (
     <div className="min-h-screen font-sans dashboard-bg flex flex-col">
-      {/* Admin Inspection Banner */}
       {isAdmin && isInspectionMode && (
         <div className="bg-amber-500 text-slate-950 px-4 py-2 text-xs font-bold flex items-center justify-between shadow-md z-40 relative">
           <div className="flex items-center gap-2">
@@ -516,7 +476,6 @@ export default function DashboardHome({
         </div>
       )}
 
-      {/* Header */}
       <motion.header
         className="sticky top-0 z-30 px-4 md:px-8 py-3 md:py-4 flex items-center gap-3"
         style={{
@@ -539,7 +498,6 @@ export default function DashboardHome({
           </div>
         </div>
 
-        {/* Desktop Header Navigation Tabs */}
         <div className="hidden lg:flex items-center gap-1 mx-auto bg-slate-200/50 dark:bg-slate-800/50 p-1 rounded-full border border-slate-300/40 dark:border-slate-700/40">
           {TABS.map(({ id, icon: Icon, label }) => {
             const isActive = activeTab === id;
@@ -567,9 +525,7 @@ export default function DashboardHome({
         </div>
       </motion.header>
 
-      {/* Main Workspace */}
       <main id={`${tabPanelId}-panel`} className="flex-1 px-4 md:px-8 max-w-7xl mx-auto w-full pt-5 pb-28 lg:pb-12">
-        {/* Inactive Subscription Warning Banner */}
         {isUnsubscribed && (
           <motion.div
             initial={{ opacity: 0, y: -8 }}
@@ -635,7 +591,6 @@ export default function DashboardHome({
         </AnimatePresence>
       </main>
 
-      {/* Floating Bottom Nav (Mobile display) */}
       <motion.nav
         className="lg:hidden fixed bottom-5 left-1/2 -translate-x-1/2 z-40 flex items-center p-1.5 gap-1"
         style={{

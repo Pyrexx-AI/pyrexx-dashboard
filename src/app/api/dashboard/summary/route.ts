@@ -1,25 +1,26 @@
 import { NextRequest, NextResponse } from "next/server";
-import { createClient } from "@/lib/supabase/server";
-import { callRecordStore } from "@/lib/retell/store";
+import { createClient, createAdminClient } from "@/lib/supabase/server";
+import { fetchClinicCallsFromRetell } from "@/lib/retell/retell-api";
 import type { CallRecord } from "@/lib/retell/types";
 import type { Meeting } from "@/components/MeetingModal";
 
 function toMeeting(record: CallRecord): Meeting {
-  return {
-    id: record.id, // Preserves canonical call_id for deterministic realtime upserts
-    name: record.patientName,
-    type: record.serviceType,
-    time: record.bookingTime
-      ? new Date(record.bookingTime).toLocaleString("en-US", {
+  const displayTimestamp = record.bookingTime || record.startedAt;
+  const parsedDate = displayTimestamp ? new Date(displayTimestamp) : null;
+  const validTime =
+    parsedDate && !Number.isNaN(parsedDate.getTime())
+      ? parsedDate.toLocaleString("en-US", {
           weekday: "short",
           hour: "numeric",
           minute: "2-digit",
         })
-      : new Date(record.startedAt).toLocaleString("en-US", {
-          weekday: "short",
-          hour: "numeric",
-          minute: "2-digit",
-        }),
+      : "Recent";
+
+  return {
+    id: record.id,
+    name: record.patientName,
+    type: record.serviceType,
+    time: validTime,
     status: record.status,
     transcriptPreview: record.transcriptPreview,
     bookedAt: record.outcome === "booked" ? "recently" : undefined,
@@ -28,7 +29,9 @@ function toMeeting(record: CallRecord): Meeting {
 
 export async function GET(req: NextRequest) {
   const supabase = await createClient();
-  const { data: { user } } = await supabase.auth.getUser();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
 
   if (!user) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
@@ -39,7 +42,6 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ error: "Missing clinicId" }, { status: 400 });
   }
 
-  // Authorization Check: Verify caller is an Admin or owner/staff of the requested clinic
   const { data: profile } = await supabase
     .from("profiles")
     .select("role, clinic_id")
@@ -56,11 +58,22 @@ export async function GET(req: NextRequest) {
     );
   }
 
-  const [recent, confirmed, upcoming] = await Promise.all([
-    callRecordStore.getByStatus(clinicId, "Completed", 5),
-    callRecordStore.getByStatus(clinicId, "Confirmed", 5),
-    callRecordStore.getUpcomingBookings(clinicId, 5),
-  ]);
+  const adminSupabase = createAdminClient();
+  const { data: clinic } = await adminSupabase
+    .from("clinics")
+    .select("agent_id")
+    .eq("id", clinicId)
+    .maybeSingle();
+
+  const allCalls = await fetchClinicCallsFromRetell(clinic?.agent_id, { limit: 100, maxPages: 1 });
+  const now = Date.now();
+
+  const recent = allCalls.filter((c) => c.status === "Completed" || c.status === "Escalated").slice(0, 5);
+  const confirmed = allCalls.filter((c) => c.status === "Confirmed" || c.outcome === "booked").slice(0, 5);
+  const upcoming = allCalls
+    .filter((c) => c.bookingTime && new Date(c.bookingTime).getTime() >= now)
+    .sort((a, b) => new Date(a.bookingTime!).getTime() - new Date(b.bookingTime!).getTime())
+    .slice(0, 5);
 
   return NextResponse.json({
     recentCalls: recent.map(toMeeting),
