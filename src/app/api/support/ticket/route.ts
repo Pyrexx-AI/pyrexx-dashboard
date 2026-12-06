@@ -3,7 +3,6 @@ import { createClient, createAdminClient } from "@/lib/supabase/server";
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
-// Lightweight per-instance sliding-window limiter for public onboarding support
 const hits = new Map<string, number[]>();
 function checkRateLimit(key: string, max = 6, windowMs = 60_000): boolean {
   const now = Date.now();
@@ -65,18 +64,19 @@ export async function POST(req: NextRequest) {
 
   if (!email || !EMAIL_RE.test(email) || !message) {
     return NextResponse.json(
-      { error: "Please provide a valid email address and describe your issue." },
+      { error: "Please provide a valid work email address and describe your issue." },
       { status: 400 }
     );
   }
 
   const admin = createAdminClient();
 
-  // If authenticated, enrich with verified profile clinic_id
   let resolvedClinicId = clinicId;
   try {
     const supabase = await createClient();
-    const { data: { user } } = await supabase.auth.getUser();
+    const {
+      data: { user },
+    } = await supabase.auth.getUser();
     if (user && !resolvedClinicId) {
       const { data: profile } = await supabase
         .from("profiles")
@@ -107,7 +107,6 @@ export async function POST(req: NextRequest) {
     submitted_by_name: name || null,
   };
 
-  // 1. Persist ticket in shared support_tickets table
   const { data: ticket, error: insertErr } = await admin
     .from("support_tickets")
     .insert({
@@ -126,7 +125,6 @@ export async function POST(req: NextRequest) {
     console.error("[Support Ticket DB Error]:", insertErr);
   }
 
-  // 2. Mirror into crm.pyrexxai.com inbox thread so agency ops sees it immediately
   try {
     const crm = admin as unknown as CrmSupportClient;
     const { data: agencyOrg } = await crm
@@ -195,7 +193,6 @@ export async function POST(req: NextRequest) {
     console.warn("[Support Ticket CRM Mirror Warning]:", crmErr);
   }
 
-  // 3. Dispatch formatted email directly to support@pyrexxai.com via Resend REST API
   const resendKey = process.env.RESEND_API_KEY;
   if (resendKey) {
     const html = `
