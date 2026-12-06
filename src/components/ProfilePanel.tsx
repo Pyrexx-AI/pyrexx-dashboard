@@ -8,7 +8,7 @@ import {
   Building2, Bot, Users, CreditCard, Bell,
   Calendar, MapPin, Phone, Globe, Clock,
   Database, CheckCircle2, Pencil, UserPlus, LogOut, Download, Loader2, Shield,
-  AlertCircle, Mail, X
+  AlertCircle, Mail, X, Gift, Copy, Check
 } from "lucide-react";
 import Switch from "./ui/Switch";
 import SupportModal from "./SupportModal";
@@ -34,12 +34,35 @@ interface NotificationPrefs {
   weeklyReport: boolean;
 }
 
+interface BusinessHour {
+  day: string;
+  time: string;
+}
+
+interface ReferralInfo {
+  referralCode: string;
+  referralUrl: string;
+  referrals: { id: string; referred_clinic_name: string; status: string; created_at: string }[];
+}
+
 const DEFAULT_PREFS: NotificationPrefs = {
   dailyDigest: true,
   missedCallSms: true,
   newBookingPush: true,
   weeklyReport: false,
 };
+
+const DEFAULT_HOURS: BusinessHour[] = [
+  { day: "Mon – Fri", time: "8:00 AM – 7:00 PM" },
+  { day: "Saturday", time: "9:00 AM – 4:00 PM" },
+  { day: "Sunday", time: "Closed" },
+];
+
+const VOICE_OPTIONS = [
+  { id: "11labs-Cimo", label: "Sarah — Warm & Professional (US English)" },
+  { id: "11labs-Adrian", label: "Adrian — Calm & Reassuring (US English)" },
+  { id: "11labs-Hailey", label: "Claire — Crisp & Executive (US English)" },
+] as const;
 
 const containerV: Variants = {
   hidden: { opacity: 0 },
@@ -131,7 +154,7 @@ function SimpleModal({ open, title, onClose, children }: { open: boolean; title:
           />
           <motion.div
             initial={{ scale: 0.95, opacity: 0, y: 15 }} animate={{ scale: 1, opacity: 1, y: 0 }} exit={{ scale: 0.95, opacity: 0, y: 15 }}
-            className="relative card w-full max-w-sm p-0 overflow-hidden"
+            className="relative card w-full max-w-md p-0 overflow-hidden"
           >
             <div className="px-5 py-4 flex justify-between items-center border-b" style={{ borderColor: "var(--border-subtle)" }}>
               <h2 className="text-sm font-bold" style={{ color: "var(--text-primary)" }}>{title}</h2>
@@ -139,7 +162,7 @@ function SimpleModal({ open, title, onClose, children }: { open: boolean; title:
                 <X size={16} aria-hidden="true" />
               </button>
             </div>
-            <div className="p-5">{children}</div>
+            <div className="p-5 max-h-[80vh] overflow-y-auto custom-scroll">{children}</div>
           </motion.div>
         </div>
       )}
@@ -178,6 +201,9 @@ export default function ProfilePanel({
 
   const [editAiOpen, setEditAiOpen] = useState(false);
   const [editAiName, setEditAiName] = useState("");
+  const [editGreeting, setEditGreeting] = useState("");
+  const [editVoiceId, setEditVoiceId] = useState("11labs-Cimo");
+  const [editHours, setEditHours] = useState<BusinessHour[]>(DEFAULT_HOURS);
   const [editAiSaving, setEditAiSaving] = useState(false);
   const [editAiError, setEditAiError] = useState<string | null>(null);
 
@@ -187,6 +213,8 @@ export default function ProfilePanel({
   const [inviteError, setInviteError] = useState<string | null>(null);
   const [inviteSuccess, setInviteSuccess] = useState(false);
 
+  const [referral, setReferral] = useState<ReferralInfo | null>(null);
+  const [copiedRef, setCopiedRef] = useState(false);
   const [exporting, setExporting] = useState(false);
 
   const [clinic, setClinic] = useState<Clinic | null>(null);
@@ -203,13 +231,13 @@ export default function ProfilePanel({
     async function fetchData(id: string) {
       setLoadingData(true);
       const supabase = createClient();
-
       const { data: { user } } = await supabase.auth.getUser();
 
-      const [clinicRes, teamRes, viewerRes] = await Promise.all([
+      const [clinicRes, teamRes, viewerRes, refRes] = await Promise.all([
         supabase.from("clinics").select("*").eq("id", id).single(),
         supabase.from("profiles").select("*").eq("clinic_id", id),
         user ? supabase.from("profiles").select("role").eq("id", user.id).single() : Promise.resolve({ data: null }),
+        fetch(`/api/clinic/referrals?clinicId=${encodeURIComponent(id)}`).then((r) => (r.ok ? r.json() : null)),
       ]);
 
       if (clinicRes.data) {
@@ -221,6 +249,7 @@ export default function ProfilePanel({
       }
       if (teamRes.data) setTeam(teamRes.data);
       if (viewerRes.data) setViewerRole(viewerRes.data.role);
+      if (refRes) setReferral(refRes);
 
       setLoadingData(false);
     }
@@ -325,24 +354,40 @@ export default function ProfilePanel({
   }
 
   function openEditAi() {
-    setEditAiName(clinic?.receptionist_name || "");
+    const savedHours = Array.isArray(clinic?.business_hours)
+      ? (clinic?.business_hours as unknown as BusinessHour[])
+      : DEFAULT_HOURS;
+
+    setEditAiName(clinic?.receptionist_name || "Aria");
+    setEditGreeting(
+      clinic?.greeting_override ||
+        `Thank you for calling ${clinic?.name || "us"}, this is ${clinic?.receptionist_name || "Aria"}. How can I help you today?`
+    );
+    setEditVoiceId(clinic?.voice_id || "11labs-Cimo");
+    setEditHours(savedHours);
     setEditAiError(null);
     setEditAiOpen(true);
   }
 
-  async function handleSaveAiName(e: React.FormEvent) {
+  async function handleSaveAiSettings(e: React.FormEvent) {
     e.preventDefault();
     if (!clinicId) return;
     setEditAiSaving(true);
     setEditAiError(null);
     try {
-      const res = await fetch("/api/clinic/update-profile", {
+      const res = await fetch("/api/clinic/update-voice-agent", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ clinicId, receptionistName: editAiName }),
+        body: JSON.stringify({
+          clinicId,
+          receptionistName: editAiName,
+          greetingScript: editGreeting,
+          voiceId: editVoiceId,
+          businessHours: editHours,
+        }),
       });
       const json = await res.json();
-      if (!res.ok) throw new Error(json.error || "Could not save changes");
+      if (!res.ok) throw new Error(json.error || "Could not update AI voice settings");
       setClinic(json.clinic);
       setEditAiOpen(false);
     } catch (err) {
@@ -402,6 +447,17 @@ export default function ProfilePanel({
       alert(err instanceof Error ? err.message : "Could not export data");
     } finally {
       setExporting(false);
+    }
+  }
+
+  async function copyReferralLink() {
+    if (!referral?.referralUrl) return;
+    try {
+      await navigator.clipboard.writeText(referral.referralUrl);
+      setCopiedRef(true);
+      setTimeout(() => setCopiedRef(false), 2000);
+    } catch {
+      /* ignore */
     }
   }
 
@@ -503,15 +559,21 @@ export default function ProfilePanel({
       .toUpperCase(),
   };
 
+  const activeVoiceLabel =
+    VOICE_OPTIONS.find((v) => v.id === (clinic?.voice_id || "11labs-Cimo"))?.label ||
+    "Sarah — Warm & Professional (US English)";
+
+  const activeHours = Array.isArray(clinic?.business_hours)
+    ? (clinic.business_hours as unknown as BusinessHour[])
+    : DEFAULT_HOURS;
+
   const aiSettings = {
     agentName: clinic?.receptionist_name || "Aria",
-    voice: "Empathetic, Human-Like Clinical Voice",
-    greeting: `Thank you for calling ${clinic?.name || "us"}, this is ${clinic?.receptionist_name || "Aria"}. How can I help you today?`,
-    hours: [
-      { day: "Mon – Fri", time: "8:00 AM – 7:00 PM" },
-      { day: "Saturday",  time: "9:00 AM – 4:00 PM" },
-      { day: "Sunday",    time: "Closed" },
-    ],
+    voice: activeVoiceLabel,
+    greeting:
+      clinic?.greeting_override ||
+      `Thank you for calling ${clinic?.name || "us"}, this is ${clinic?.receptionist_name || "Aria"}. How can I help you today?`,
+    hours: activeHours,
   };
 
   const colors = ["#48C4C6", "#8952A5", "#60A5FA", "#F59E0B"];
@@ -572,7 +634,7 @@ export default function ProfilePanel({
       <motion.div variants={itemV}>
         <h2 className="text-lg font-bold" style={{ color: "var(--text-primary)" }}>Profile &amp; Settings</h2>
         <p className="text-xs mt-0.5" style={{ color: "var(--text-muted)" }}>
-          Manage your clinic, AI receptionist, team, and integrations
+          Manage your clinic, AI receptionist, team, referrals, and integrations
         </p>
       </motion.div>
 
@@ -697,6 +759,62 @@ export default function ProfilePanel({
               ))}
             </ul>
           </Section>
+
+          {/* Viral Practice Referral Loop */}
+          {referral && (
+            <Section
+              icon={Gift}
+              iconBg="var(--teal-surface)"
+              iconColor="var(--teal)"
+              title="Refer a Colleague Clinic — Earn 1 Free Month"
+            >
+              <p className="text-xs leading-relaxed" style={{ color: "var(--text-secondary)" }}>
+                Share your private referral link with another practice owner. When they activate their subscription, they receive priority onboarding and you earn <strong>1 free monthly cycle ($1,000–$1,500 value)</strong> credited automatically.
+              </p>
+              <div className="flex items-center gap-2">
+                <input
+                  readOnly
+                  value={referral.referralUrl}
+                  onFocus={(e) => e.target.select()}
+                  className="flex-1 px-3 py-2 rounded-xl text-xs font-mono outline-none truncate"
+                  style={modalInputStyle}
+                />
+                <button
+                  type="button"
+                  onClick={copyReferralLink}
+                  className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold cursor-pointer flex-shrink-0"
+                  style={{
+                    background: copiedRef ? "var(--success-surface)" : "var(--teal)",
+                    color: copiedRef ? "var(--success-text)" : "#fff",
+                  }}
+                >
+                  {copiedRef ? <Check size={13} /> : <Copy size={13} />}
+                  {copiedRef ? "Copied" : "Copy Link"}
+                </button>
+              </div>
+              {referral.referrals.length > 0 && (
+                <div className="pt-2 border-t space-y-1.5" style={{ borderColor: "var(--border-subtle)" }}>
+                  <p className="text-[10px] font-bold uppercase tracking-wider" style={{ color: "var(--text-muted)" }}>
+                    Your Referrals ({referral.referrals.length})
+                  </p>
+                  {referral.referrals.map((r) => (
+                    <div key={r.id} className="flex items-center justify-between text-xs">
+                      <span style={{ color: "var(--text-primary)" }}>{r.referred_clinic_name}</span>
+                      <span
+                        className="badge text-[10px]"
+                        style={{
+                          background: r.status === "credited" ? "var(--success-surface)" : "var(--warning-surface)",
+                          color: r.status === "credited" ? "var(--success-text)" : "var(--warning-text)",
+                        }}
+                      >
+                        {r.status === "credited" ? "Credited" : "Pending Payment"}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </Section>
+          )}
         </div>
 
         <div className="flex flex-col gap-4">
@@ -901,8 +1019,8 @@ export default function ProfilePanel({
         </form>
       </SimpleModal>
 
-      <SimpleModal open={editAiOpen} title="Edit AI Receptionist" onClose={() => setEditAiOpen(false)}>
-        <form onSubmit={handleSaveAiName} className="flex flex-col gap-3">
+      <SimpleModal open={editAiOpen} title="Configure AI Receptionist" onClose={() => setEditAiOpen(false)}>
+        <form onSubmit={handleSaveAiSettings} className="flex flex-col gap-3">
           <div>
             <label className="block text-xs font-semibold mb-1.5" style={{ color: "var(--text-secondary)" }}>Agent Name</label>
             <input
@@ -911,15 +1029,56 @@ export default function ProfilePanel({
               onChange={(e) => setEditAiName(e.target.value)}
               className={modalInputClass} style={modalInputStyle}
             />
-            <p className="text-[11px] mt-1.5" style={{ color: "var(--text-muted)" }}>
-              This is the name your AI receptionist uses when answering calls. Voice, hours, and greeting script are configured by Pyrexx AI during your 14-business-day launch — reach out to adjust those.
-            </p>
+          </div>
+          <div>
+            <label className="block text-xs font-semibold mb-1.5" style={{ color: "var(--text-secondary)" }}>Voice Persona</label>
+            <select
+              value={editVoiceId}
+              onChange={(e) => setEditVoiceId(e.target.value)}
+              className={`${modalInputClass} cursor-pointer`}
+              style={modalInputStyle}
+            >
+              {VOICE_OPTIONS.map((v) => (
+                <option key={v.id} value={v.id}>{v.label}</option>
+              ))}
+            </select>
+          </div>
+          <div>
+            <label className="block text-xs font-semibold mb-1.5" style={{ color: "var(--text-secondary)" }}>Opening Greeting Script</label>
+            <textarea
+              rows={3}
+              required
+              value={editGreeting}
+              onChange={(e) => setEditGreeting(e.target.value)}
+              className={`${modalInputClass} resize-none`}
+              style={modalInputStyle}
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-semibold mb-1.5" style={{ color: "var(--text-secondary)" }}>Display Business Hours</label>
+            <div className="space-y-2">
+              {editHours.map((h, i) => (
+                <div key={h.day} className="grid grid-cols-2 gap-2 items-center">
+                  <span className="text-xs font-medium" style={{ color: "var(--text-secondary)" }}>{h.day}</span>
+                  <input
+                    value={h.time}
+                    onChange={(e) => {
+                      const next = [...editHours];
+                      next[i] = { ...next[i], time: e.target.value };
+                      setEditHours(next);
+                    }}
+                    className="px-2.5 py-1.5 rounded-lg text-xs outline-none"
+                    style={modalInputStyle}
+                  />
+                </div>
+              ))}
+            </div>
           </div>
           {editAiError && <p className="text-[11px]" style={{ color: "var(--error-text)" }} role="alert">{editAiError}</p>}
           <div className="flex gap-2 justify-end mt-2 pt-3 border-t" style={{ borderColor: "var(--border-subtle)" }}>
             <button type="button" onClick={() => setEditAiOpen(false)} className="px-4 py-2 rounded-xl text-xs font-semibold transition-colors" style={{ background: "var(--bg-sunken)", color: "var(--text-secondary)" }}>Cancel</button>
             <button type="submit" disabled={editAiSaving} className="px-4 py-2 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-colors disabled:opacity-60" style={{ background: "var(--teal)", color: "#fff" }}>
-              {editAiSaving && <Loader2 size={12} className="animate-spin" aria-hidden="true" />} Save Changes
+              {editAiSaving && <Loader2 size={12} className="animate-spin" aria-hidden="true" />} Save &amp; Sync Agent
             </button>
           </div>
         </form>

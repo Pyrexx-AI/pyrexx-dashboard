@@ -397,7 +397,6 @@ export default function DashboardHome({
   useEffect(() => {
     setMounted(true);
 
-    // Show conversion-focused "Complete Payment Now" modal once per session for unpaid clinic logins
     if (isUnsubscribed && initialClinicId) {
       try {
         const key = `pyrexx_pay_prompt_${initialClinicId}`;
@@ -416,7 +415,7 @@ export default function DashboardHome({
       return;
     }
 
-    fetchOverview(initialClinicId)
+    fetchOverview(initialClinicId);
 
     const supabase = createClient();
     const channel = supabase
@@ -430,7 +429,7 @@ export default function DashboardHome({
           filter: `id=eq.${initialClinicId}`,
         },
         () => {
-          fetchOverview(initialClinicId)
+          fetchOverview(initialClinicId);
         }
       )
       .subscribe();
@@ -623,7 +622,12 @@ export default function DashboardHome({
         })}
       </motion.nav>
 
-      <MeetingModal isOpen={!!selectedMeeting} onClose={() => setSelected(null)} meeting={selectedMeeting} />
+      <MeetingModal
+        isOpen={!!selectedMeeting}
+        onClose={() => setSelected(null)}
+        meeting={selectedMeeting}
+        clinicId={initialClinicId}
+      />
 
       {initialClinicId && (
         <CompletePaymentModal

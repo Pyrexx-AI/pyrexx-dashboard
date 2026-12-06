@@ -12,6 +12,7 @@ interface SignedDoc {
 
 interface OnboardingStartBody {
   resumableClinicId?: string | null;
+  referralCode?: string | null;
   clinicName: string;
   website: string | null;
   phoneNumber: string;
@@ -38,6 +39,7 @@ export async function POST(req: NextRequest) {
 
   const {
     resumableClinicId,
+    referralCode,
     clinicName,
     website,
     phoneNumber,
@@ -81,6 +83,21 @@ export async function POST(req: NextRequest) {
   const supabase = createAdminClient();
   const plan = getPlan(planTier);
 
+  // 1. Resolve optional practice referral code
+  let referredByClinicId: string | null = null;
+  const cleanRefCode = referralCode?.trim().toUpperCase();
+  if (cleanRefCode) {
+    const { data: refClinic } = await supabase
+      .from("clinics")
+      .select("id")
+      .eq("referral_code", cleanRefCode)
+      .maybeSingle();
+
+    if (refClinic?.id) {
+      referredByClinicId = refClinic.id;
+    }
+  }
+
   const clinicPayload = {
     name: clinicName.trim(),
     website: website?.trim() || null,
@@ -93,6 +110,7 @@ export async function POST(req: NextRequest) {
     plan_tier: planTier,
     plan_price_cents: plan?.priceCents || 0,
     status: "onboarding" as const,
+    referred_by_clinic_id: referredByClinicId,
   };
 
   let clinicId: string | null = null;
@@ -152,7 +170,6 @@ export async function POST(req: NextRequest) {
       .select("id")
       .single();
 
-    // Defensive fallback if Postgres crm_provider enum hasn't been migrated yet
     if (clinicError?.code === "22P02") {
       console.warn(`[Onboarding] Enum fallback for crm_provider="${crmProvider}" — run SQL migration 0002.`);
       const retry = await supabase
@@ -182,6 +199,21 @@ export async function POST(req: NextRequest) {
       );
     }
     clinicId = clinic.id;
+  }
+
+  // 2. Track referral entry in clinic_referrals if referred
+  if (referredByClinicId && cleanRefCode) {
+    try {
+      await supabase.from("clinic_referrals").insert({
+        referrer_clinic_id: referredByClinicId,
+        referred_clinic_id: clinicId,
+        referred_clinic_name: clinicName.trim(),
+        referral_code: cleanRefCode,
+        status: "pending",
+      });
+    } catch (refInsertErr) {
+      console.warn("[Onboarding Referral Tracking Warning]:", refInsertErr);
+    }
   }
 
   const agreementRows = signedDocuments.map((doc) => ({

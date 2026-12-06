@@ -1,3 +1,4 @@
+
 export type Json =
   | string
   | number
@@ -113,6 +114,44 @@ export type Database = {
           },
         ]
       }
+      clinic_referrals: {
+        Row: {
+          created_at: string
+          id: string
+          referral_code: string
+          referred_clinic_id: string | null
+          referred_clinic_name: string
+          referrer_clinic_id: string
+          status: string
+        }
+        Insert: {
+          created_at?: string
+          id?: string
+          referral_code: string
+          referred_clinic_id?: string | null
+          referred_clinic_name: string
+          referrer_clinic_id: string
+          status?: string
+        }
+        Update: {
+          created_at?: string
+          id?: string
+          referral_code?: string
+          referred_clinic_id?: string | null
+          referred_clinic_name?: string
+          referrer_clinic_id?: string
+          status?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "clinic_referrals_referrer_clinic_id_fkey"
+            columns: ["referrer_clinic_id"]
+            isOneToOne: false
+            referencedRelation: "clinics"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
       clinics: {
         Row: {
           agent_id: string | null
@@ -130,6 +169,7 @@ export type Database = {
           dodo_product_id: string | null
           dodo_subscription_id: string | null
           escalation_phone_number: string | null
+          greeting_override: string | null
           id: string
           name: string
           notification_preferences: Json
@@ -137,12 +177,15 @@ export type Database = {
           plan_price_cents: number
           plan_tier: Database["public"]["Enums"]["plan_tier"]
           receptionist_name: string
+          referral_code: string | null
+          referred_by_clinic_id: string | null
           setup_fee_paid: boolean
           status: Database["public"]["Enums"]["clinic_status"]
           subscription_status:
             | Database["public"]["Enums"]["subscription_status"]
             | null
           updated_at: string
+          voice_id: string | null
           website: string | null
         }
         Insert: {
@@ -161,6 +204,7 @@ export type Database = {
           dodo_product_id?: string | null
           dodo_subscription_id?: string | null
           escalation_phone_number?: string | null
+          greeting_override?: string | null
           id?: string
           name: string
           notification_preferences?: Json
@@ -168,12 +212,15 @@ export type Database = {
           plan_price_cents?: number
           plan_tier?: Database["public"]["Enums"]["plan_tier"]
           receptionist_name: string
+          referral_code?: string | null
+          referred_by_clinic_id?: string | null
           setup_fee_paid?: boolean
           status?: Database["public"]["Enums"]["clinic_status"]
           subscription_status?:
             | Database["public"]["Enums"]["subscription_status"]
             | null
           updated_at?: string
+          voice_id?: string | null
           website?: string | null
         }
         Update: {
@@ -192,6 +239,7 @@ export type Database = {
           dodo_product_id?: string | null
           dodo_subscription_id?: string | null
           escalation_phone_number?: string | null
+          greeting_override?: string | null
           id?: string
           name?: string
           notification_preferences?: Json
@@ -199,12 +247,15 @@ export type Database = {
           plan_price_cents?: number
           plan_tier?: Database["public"]["Enums"]["plan_tier"]
           receptionist_name?: string
+          referral_code?: string | null
+          referred_by_clinic_id?: string | null
           setup_fee_paid?: boolean
           status?: Database["public"]["Enums"]["clinic_status"]
           subscription_status?:
             | Database["public"]["Enums"]["subscription_status"]
             | null
           updated_at?: string
+          voice_id?: string | null
           website?: string | null
         }
         Relationships: []
@@ -383,10 +434,10 @@ export type Database = {
           clinic_id?: string | null
           created_at?: string
           diagnostics?: Json
-          email?: string
+          email: string
           id?: string
-          message?: string
-          source_app?: string
+          message: string
+          source_app: string
           status?: string
           subject?: string
         }

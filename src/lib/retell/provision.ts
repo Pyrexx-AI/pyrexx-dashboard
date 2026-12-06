@@ -39,7 +39,7 @@ function buildSystemPrompt(clinic: Clinic, hasDistinctEscalation: boolean): stri
   return `You are ${clinic.receptionist_name}, the empathetic, human-like AI phone receptionist for ${clinic.name}.
 
 Always begin by identifying yourself clearly as the clinic's AI receptionist:
-"Thank you for calling ${clinic.name}, this is ${clinic.receptionist_name}, your AI receptionist. How can I help you today?"
+"${clinic.greeting_override || `Thank you for calling ${clinic.name}, this is ${clinic.receptionist_name}, your AI receptionist. How can I help you today?`}"
 
 ${crmLine}
 
@@ -66,8 +66,6 @@ export async function provisionAiReceptionistAgent(clinic: Clinic): Promise<Prov
     const mainDigits = normalizeLast10Digits(clinic.phone_number);
     const escDigits = normalizeLast10Digits(clinic.escalation_phone_number);
 
-    // Prevent Conditional Call Forwarding infinite loop by never auto-transferring
-    // back onto the clinic's primary forwarded line.
     const hasDistinctEscalation = Boolean(
       clinic.escalation_phone_number && escDigits && escDigits !== mainDigits
     );
@@ -87,9 +85,14 @@ export async function provisionAiReceptionistAgent(clinic: Clinic): Promise<Prov
         ]
       : [];
 
+    const chosenVoiceId = clinic.voice_id || DEFAULT_VOICE_ID;
+
     const llm = await client.llm.create({
       model: "gpt-4.1",
       general_prompt: buildSystemPrompt(clinic, hasDistinctEscalation),
+      begin_message:
+        clinic.greeting_override ||
+        `Thank you for calling ${clinic.name}, this is ${clinic.receptionist_name}, your AI receptionist. How can I help you today?`,
       ...(generalTools.length > 0 ? { general_tools: generalTools } : {}),
       default_dynamic_variables: {
         clinic_id: clinic.id,
@@ -103,7 +106,7 @@ export async function provisionAiReceptionistAgent(clinic: Clinic): Promise<Prov
 
     const agent = await client.agent.create({
       agent_name: `${clinic.name} — ${clinic.receptionist_name}`,
-      voice_id: DEFAULT_VOICE_ID,
+      voice_id: chosenVoiceId,
       response_engine: { type: "retell-llm", llm_id: llm.llm_id },
       ...(webhookUrl
         ? {

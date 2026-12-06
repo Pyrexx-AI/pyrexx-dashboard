@@ -1,8 +1,8 @@
 "use client";
 
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import { motion, AnimatePresence } from "framer-motion";
-import { X, Clock, User, Phone, MessageSquare } from "lucide-react";
+import { X, Clock, User, Phone, MessageSquare, Volume2, Loader2 } from "lucide-react";
 
 export interface Meeting {
   id: number | string;
@@ -14,10 +14,18 @@ export interface Meeting {
   bookedAt?: string;
 }
 
+interface CallDetailPayload {
+  recordingUrl: string | null;
+  transcript: string | null;
+  turns: { role: "agent" | "user"; content: string }[];
+  summary: string | null;
+}
+
 interface MeetingModalProps {
   isOpen: boolean;
   onClose: () => void;
   meeting: Meeting | null;
+  clinicId?: string;
 }
 
 function statusStyle(status: string) {
@@ -39,9 +47,35 @@ const fields = [
   { icon: Clock, labelKey: "Time", valueKey: "time" as const },
 ];
 
-export default function MeetingModal({ isOpen, onClose, meeting }: MeetingModalProps) {
+export default function MeetingModal({ isOpen, onClose, meeting, clinicId }: MeetingModalProps) {
   const closeRef = useRef<HTMLButtonElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
+
+  const [detail, setDetail] = useState<CallDetailPayload | null>(null);
+  const [loadingDetail, setLoadingDetail] = useState(false);
+
+  useEffect(() => {
+    if (!isOpen || !meeting || !clinicId || typeof meeting.id !== "string") {
+      setDetail(null);
+      return;
+    }
+
+    let cancelled = false;
+    setLoadingDetail(true);
+    fetch(`/api/dashboard/calls/${encodeURIComponent(meeting.id)}?clinicId=${encodeURIComponent(clinicId)}`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((json: CallDetailPayload | null) => {
+        if (!cancelled && json) setDetail(json);
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) setLoadingDetail(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, meeting, clinicId]);
 
   useEffect(() => {
     if (isOpen) {
@@ -92,12 +126,11 @@ export default function MeetingModal({ isOpen, onClose, meeting }: MeetingModalP
     <AnimatePresence>
       {isOpen && (
         <div
-          className="fixed inset-0 z-[60] flex items-center justify-center p-4"
+          className="fixed inset-0 z-[60] flex items-end sm:items-center justify-center p-0 sm:p-4"
           role="dialog"
           aria-modal="true"
           aria-labelledby={titleId}
         >
-          {/* Backdrop */}
           <motion.div
             className="absolute inset-0"
             style={{ background: "rgba(10,5,20,0.60)", backdropFilter: "blur(8px)" }}
@@ -109,10 +142,9 @@ export default function MeetingModal({ isOpen, onClose, meeting }: MeetingModalP
             aria-hidden="true"
           />
 
-          {/* Card */}
           <motion.div
             ref={panelRef}
-            className="relative w-full max-w-sm flex flex-col"
+            className="relative w-full sm:max-w-md flex flex-col"
             style={{
               background: "var(--bg-card)",
               borderRadius: "1.5rem",
@@ -124,14 +156,13 @@ export default function MeetingModal({ isOpen, onClose, meeting }: MeetingModalP
             exit={{ scale: 0.94, opacity: 0, y: 16 }}
             transition={{ type: "spring", stiffness: 360, damping: 26 }}
           >
-            {/* Header */}
             <div
               className="flex items-center justify-between px-5 py-4"
               style={{ borderBottom: "1px solid var(--border-subtle)" }}
             >
               <div>
                 <h2 id={titleId} className="text-base font-bold" style={{ color: "var(--text-primary)" }}>
-                  Meeting Details
+                  Call Record &amp; Audio
                 </h2>
                 <span className="badge mt-1 text-[10px]" style={{ background: statusBg, color: statusColor }}>
                   {meeting.status}
@@ -141,7 +172,7 @@ export default function MeetingModal({ isOpen, onClose, meeting }: MeetingModalP
                 ref={closeRef}
                 type="button"
                 onClick={onClose}
-                aria-label="Close meeting details"
+                aria-label="Close call details"
                 className="flex items-center justify-center w-8 h-8 rounded-full cursor-pointer transition-colors"
                 style={{ background: "var(--bg-sunken)", color: "var(--text-secondary)" }}
               >
@@ -149,8 +180,7 @@ export default function MeetingModal({ isOpen, onClose, meeting }: MeetingModalP
               </button>
             </div>
 
-            {/* Body */}
-            <div className="px-5 py-4 space-y-4 overflow-y-auto custom-scroll" style={{ maxHeight: "55vh" }}>
+            <div className="px-5 py-4 space-y-4 overflow-y-auto custom-scroll" style={{ maxHeight: "65vh" }}>
               <dl className="space-y-3">
                 {fields.map(({ icon: Icon, labelKey, valueKey }) => (
                   <div key={labelKey} className="flex items-start gap-3">
@@ -175,42 +205,75 @@ export default function MeetingModal({ isOpen, onClose, meeting }: MeetingModalP
                 ))}
               </dl>
 
-              {meeting.transcriptPreview && (
+              {loadingDetail && (
+                <div className="flex items-center gap-2 text-xs py-2" style={{ color: "var(--text-muted)" }}>
+                  <Loader2 size={14} className="animate-spin" /> Loading encrypted call recording &amp; full transcript…
+                </div>
+              )}
+
+              {detail?.recordingUrl && (
                 <div
-                  className="rounded-2xl p-4"
+                  className="rounded-2xl p-3 flex flex-col gap-2"
                   style={{ background: "var(--bg-sunken)", border: "1px solid var(--border-subtle)" }}
                 >
-                  <div className="flex items-center gap-2 mb-2">
+                  <div className="flex items-center gap-2 text-[10px] font-bold uppercase tracking-wider" style={{ color: "var(--teal-text)" }}>
+                    <Volume2 size={12} aria-hidden="true" /> Call Audio Playback
+                  </div>
+                  <audio controls preload="none" src={detail.recordingUrl} className="w-full h-9" />
+                </div>
+              )}
+
+              {detail?.turns && detail.turns.length > 0 ? (
+                <div
+                  className="rounded-2xl p-3.5 space-y-2.5"
+                  style={{ background: "var(--bg-sunken)", border: "1px solid var(--border-subtle)" }}
+                >
+                  <div className="flex items-center gap-2">
                     <MessageSquare size={12} style={{ color: "var(--teal)" }} aria-hidden="true" />
-                    <h4
-                      className="text-[10px] font-bold uppercase tracking-wider"
-                      style={{ color: "var(--teal-text)" }}
-                    >
-                      AI Transcript Preview
+                    <h4 className="text-[10px] font-bold uppercase tracking-wider" style={{ color: "var(--teal-text)" }}>
+                      Full Call Transcript
                     </h4>
                   </div>
-                  <p className="text-xs italic leading-relaxed" style={{ color: "var(--text-secondary)" }}>
-                    "{meeting.transcriptPreview}"
-                  </p>
+                  <div className="space-y-2 max-h-48 overflow-y-auto custom-scroll pr-1">
+                    {detail.turns.map((t, i) => (
+                      <div key={i} className="text-xs leading-relaxed">
+                        <span
+                          className="font-bold mr-1"
+                          style={{ color: t.role === "agent" ? "var(--teal-text)" : "var(--purple-text)" }}
+                        >
+                          {t.role === "agent" ? "AI:" : "Caller:"}
+                        </span>
+                        <span style={{ color: "var(--text-secondary)" }}>{t.content}</span>
+                      </div>
+                    ))}
+                  </div>
                 </div>
+              ) : (
+                (detail?.summary || meeting.transcriptPreview) && (
+                  <div
+                    className="rounded-2xl p-4"
+                    style={{ background: "var(--bg-sunken)", border: "1px solid var(--border-subtle)" }}
+                  >
+                    <div className="flex items-center gap-2 mb-2">
+                      <MessageSquare size={12} style={{ color: "var(--teal)" }} aria-hidden="true" />
+                      <h4 className="text-[10px] font-bold uppercase tracking-wider" style={{ color: "var(--teal-text)" }}>
+                        AI Summary
+                      </h4>
+                    </div>
+                    <p className="text-xs italic leading-relaxed" style={{ color: "var(--text-secondary)" }}>
+                      &quot;{detail?.summary || meeting.transcriptPreview}&quot;
+                    </p>
+                  </div>
+                )
               )}
             </div>
 
-            {/* Footer */}
             <div className="px-5 pb-5 pt-2">
               <button
                 type="button"
                 onClick={onClose}
                 className="w-full py-2.5 rounded-xl cursor-pointer font-semibold text-sm transition-colors"
                 style={{ background: "var(--teal-surface)", color: "var(--teal-text)" }}
-                onMouseOver={(e) => {
-                  e.currentTarget.style.background = "#48C4C6";
-                  e.currentTarget.style.color = "#fff";
-                }}
-                onMouseOut={(e) => {
-                  e.currentTarget.style.background = "var(--teal-surface)";
-                  e.currentTarget.style.color = "var(--teal-text)";
-                }}
               >
                 Close
               </button>

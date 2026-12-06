@@ -71,6 +71,21 @@ export async function POST(req: NextRequest) {
   }
 
   if (status === "active") {
+    // 1. Credit referring clinic if this account signed up with a referral code
+    if (clinic.referred_by_clinic_id) {
+      after(async () => {
+        try {
+          await supabase
+            .from("clinic_referrals")
+            .update({ status: "credited" })
+            .eq("referred_clinic_id", clinic.id);
+        } catch (refCredErr) {
+          console.warn("[Referral Credit Warning]:", refCredErr);
+        }
+      });
+    }
+
+    // 2. Sync to agency CRM pipeline
     after(async () => {
       await syncClinicToAgencyCrm({
         clinic,
@@ -79,6 +94,7 @@ export async function POST(req: NextRequest) {
       });
     });
 
+    // 3. Atomically acquire provisioning lock and provision Retell agent
     const { data: lockedClinic } = await supabase
       .from("clinics")
       .update({ agent_provisioning_status: "provisioning", agent_provisioning_error: null })

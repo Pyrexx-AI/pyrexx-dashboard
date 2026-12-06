@@ -5,7 +5,7 @@ import { useRouter, useSearchParams } from "next/navigation";
 import { motion, AnimatePresence, type Variants } from "framer-motion";
 import {
   Building2, Globe, Phone, PhoneForwarded, Mail, Database,
-  Bot, ArrowRight, ArrowLeft, AlertCircle, Loader2,
+  Bot, ArrowRight, ArrowLeft, AlertCircle, Loader2, Gift,
 } from "lucide-react";
 import LogoMark from "@/components/LogoMark";
 import SupportModal from "@/components/SupportModal";
@@ -92,11 +92,14 @@ const inputStyle = { background: "var(--bg-sunken)", border: "1px solid var(--bo
 export default function OnboardingWizard() {
   const router = useRouter();
   const searchParams = useSearchParams();
+
   const preselectedPlanParam = searchParams.get("plan");
   const initialPlan: PlanTier | "" =
     preselectedPlanParam === "overflow" || preselectedPlanParam === "full_time"
       ? preselectedPlanParam
       : "";
+
+  const referralCode = searchParams.get("ref")?.trim().toUpperCase() || "";
 
   const [step, setStep] = useState<Step>(0);
   const [error, setError] = useState<string | null>(null);
@@ -192,6 +195,7 @@ export default function OnboardingWizard() {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             resumableClinicId,
+            referralCode: referralCode || null,
             clinicName: form.clinicName,
             website: form.website || null,
             phoneNumber: form.phoneNumber,
@@ -270,6 +274,13 @@ export default function OnboardingWizard() {
             </p>
           </div>
         </div>
+
+        {referralCode && (
+          <div className="flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-semibold" style={{ background: "var(--teal-surface)", color: "var(--teal-text)" }}>
+            <Gift size={14} className="flex-shrink-0" />
+            <span>Referral Code Applied: {referralCode} ($500 setup credit upon activation)</span>
+          </div>
+        )}
 
         <div className="flex items-center gap-1" role="group" aria-label="Onboarding progress">
           {STEPS.map((label, i) => (
@@ -481,7 +492,6 @@ export default function OnboardingWizard() {
             </div>
           )}
 
-          {/* Persistent Support Escalation Footer Line */}
           <div className="mt-5 pt-3 border-t text-center text-[11px]" style={{ borderColor: "var(--border-subtle)", color: "var(--text-muted)" }}>
             Stuck or having an issue with onboarding?{" "}
             <button
@@ -513,6 +523,7 @@ export default function OnboardingWizard() {
           clinicName: form.clinicName || null,
           crmProvider: form.crmProvider || null,
           planTier: form.planTier || null,
+          referralCode: referralCode || null,
         }}
       />
     </div>
