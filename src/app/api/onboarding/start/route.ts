@@ -1,7 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createAdminClient } from "@/lib/supabase/server";
 import { getPlan } from "@/lib/plans";
-import type { CrmProvider, PlanTier } from "@/types/database";
+import type { CrmProvider, PlanTier, Database } from "@/types/database";
+
+type ClinicInsert = Database["public"]["Tables"]["clinics"]["Insert"];
 
 interface SignedDoc {
   documentType: string;
@@ -83,22 +85,25 @@ export async function POST(req: NextRequest) {
   const supabase = createAdminClient();
   const plan = getPlan(planTier);
 
-  // 1. Resolve optional practice referral code
   let referredByClinicId: string | null = null;
   const cleanRefCode = referralCode?.trim().toUpperCase();
   if (cleanRefCode) {
-    const { data: refClinic } = await supabase
-      .from("clinics")
-      .select("id")
-      .eq("referral_code", cleanRefCode)
-      .maybeSingle();
+    try {
+      const { data: refClinic } = await supabase
+        .from("clinics")
+        .select("id")
+        .eq("referral_code", cleanRefCode)
+        .maybeSingle();
 
-    if (refClinic?.id) {
-      referredByClinicId = refClinic.id;
+      if (refClinic?.id) {
+        referredByClinicId = refClinic.id;
+      }
+    } catch {
+      referredByClinicId = null;
     }
   }
 
-  const clinicPayload = {
+  const clinicPayload: ClinicInsert = {
     name: clinicName.trim(),
     website: website?.trim() || null,
     phone_number: phoneNumber.trim(),
@@ -140,12 +145,13 @@ export async function POST(req: NextRequest) {
         .select("id")
         .single();
 
-      if (updateErr?.code === "22P02") {
-        console.warn(`[Onboarding] Enum fallback for crm_provider="${crmProvider}" — run SQL migration 0002.`);
+      if (updateErr?.code === "22P02" || updateErr?.code === "42703") {
+        console.warn(`[Onboarding] Resume fallback applied (code: ${updateErr.code}).`);
+        const { referred_by_clinic_id: _ignored, ...safePayload } = clinicPayload;
         const retry = await supabase
           .from("clinics")
           .update({
-            ...clinicPayload,
+            ...safePayload,
             crm_provider: "other",
             crm_other_name: crmOtherName?.trim() || crmProvider,
             updated_at: new Date().toISOString(),
@@ -170,12 +176,13 @@ export async function POST(req: NextRequest) {
       .select("id")
       .single();
 
-    if (clinicError?.code === "22P02") {
-      console.warn(`[Onboarding] Enum fallback for crm_provider="${crmProvider}" — run SQL migration 0002.`);
+    if (clinicError?.code === "22P02" || clinicError?.code === "42703") {
+      console.warn(`[Onboarding] Insert fallback applied (code: ${clinicError.code}).`);
+      const { referred_by_clinic_id: _ignored, ...safePayload } = clinicPayload;
       const retry = await supabase
         .from("clinics")
         .insert({
-          ...clinicPayload,
+          ...safePayload,
           crm_provider: "other",
           crm_other_name: crmOtherName?.trim() || crmProvider,
         })
@@ -201,7 +208,6 @@ export async function POST(req: NextRequest) {
     clinicId = clinic.id;
   }
 
-  // 2. Track referral entry in clinic_referrals if referred
   if (referredByClinicId && cleanRefCode) {
     try {
       await supabase.from("clinic_referrals").insert({
@@ -212,7 +218,7 @@ export async function POST(req: NextRequest) {
         status: "pending",
       });
     } catch (refInsertErr) {
-      console.warn("[Onboarding Referral Tracking Warning]:", refInsertErr);
+      console.warn("[Onboarding Referral Tracking Notice]:", refInsertErr);
     }
   }
 

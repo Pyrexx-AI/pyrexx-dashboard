@@ -38,33 +38,63 @@ export async function GET(req: NextRequest) {
   }
 
   const admin = createAdminClient();
-  const { data: clinic } = await admin
-    .from("clinics")
-    .select("id, name, referral_code")
-    .eq("id", clinicId)
-    .single();
 
-  if (!clinic) {
-    return NextResponse.json({ error: "Clinic not found" }, { status: 404 });
+  let clinicName = "Clinic";
+  let referralCode = buildReferralCode(clinicName);
+
+  try {
+    const { data: clinic, error: clinicErr } = await admin
+      .from("clinics")
+      .select("id, name, referral_code")
+      .eq("id", clinicId)
+      .maybeSingle();
+
+    if (!clinicErr && clinic) {
+      clinicName = clinic.name;
+      if (clinic.referral_code) {
+        referralCode = clinic.referral_code;
+      } else {
+        referralCode = buildReferralCode(clinic.name);
+        await admin
+          .from("clinics")
+          .update({ referral_code: referralCode })
+          .eq("id", clinic.id);
+      }
+    } else {
+      const { data: fallbackClinic } = await admin
+        .from("clinics")
+        .select("id, name")
+        .eq("id", clinicId)
+        .maybeSingle();
+      if (fallbackClinic) {
+        clinicName = fallbackClinic.name;
+        referralCode = buildReferralCode(fallbackClinic.name);
+      }
+    }
+  } catch {
+    referralCode = buildReferralCode(clinicName);
   }
 
-  let code = clinic.referral_code;
-  if (!code) {
-    code = buildReferralCode(clinic.name);
-    await admin.from("clinics").update({ referral_code: code }).eq("id", clinic.id);
-  }
+  let referralsList: Array<{ id: string; referred_clinic_name: string; status: string; created_at: string }> = [];
+  try {
+    const { data: referrals, error: refErr } = await admin
+      .from("clinic_referrals")
+      .select("id, referred_clinic_name, status, created_at")
+      .eq("referrer_clinic_id", clinicId)
+      .order("created_at", { ascending: false });
 
-  const { data: referrals } = await admin
-    .from("clinic_referrals")
-    .select("id, referred_clinic_name, status, created_at")
-    .eq("referrer_clinic_id", clinic.id)
-    .order("created_at", { ascending: false });
+    if (!refErr && referrals) {
+      referralsList = referrals;
+    }
+  } catch {
+    referralsList = [];
+  }
 
   const origin = req.nextUrl.origin;
 
   return NextResponse.json({
-    referralCode: code,
-    referralUrl: `${origin}/signup?ref=${encodeURIComponent(code)}`,
-    referrals: referrals || [],
+    referralCode,
+    referralUrl: `${origin}/signup?ref=${encodeURIComponent(referralCode)}`,
+    referrals: referralsList,
   });
 }

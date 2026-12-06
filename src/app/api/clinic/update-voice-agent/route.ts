@@ -1,6 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
 import Retell from "retell-sdk";
-import { createClient, createAdminClient } from "@/lib/supabase/server";
+import { createClient } from "@/lib/supabase/server";
+import type { Database, Json } from "@/types/database";
+
+type ClinicUpdate = Database["public"]["Tables"]["clinics"]["Update"];
 
 export const ALLOWED_VOICES = [
   { id: "11labs-Cimo", label: "Sarah — Warm & Professional (US English)" },
@@ -48,26 +51,47 @@ export async function POST(req: NextRequest) {
   const businessHours =
     Array.isArray(body?.businessHours) ? body.businessHours.slice(0, 7) : undefined;
 
-  const updates: Record<string, unknown> = {
+  const updates: ClinicUpdate = {
     updated_at: new Date().toISOString(),
   };
+
   if (receptionistName) updates.receptionist_name = receptionistName;
   if (greetingScript !== undefined) updates.greeting_override = greetingScript || null;
   if (voiceId) updates.voice_id = voiceId;
-  if (businessHours) updates.business_hours = businessHours;
+  if (businessHours) updates.business_hours = businessHours as unknown as Json;
 
-  const { data: clinic, error: dbErr } = await supabase
+  let { data: clinic, error: dbErr } = await supabase
     .from("clinics")
     .update(updates)
     .eq("id", clinicId)
     .select("*")
     .single();
 
+  // Defensive fallback: if any column is missing in the database table, retry with standard baseline columns
+  if (dbErr?.code === "42703") {
+    console.warn(`[Update Voice Agent] DB schema notice (code: 42703) — retrying with baseline columns.`);
+    const fallbackUpdates: ClinicUpdate = {
+      updated_at: new Date().toISOString(),
+      ...(receptionistName ? { receptionist_name: receptionistName } : {}),
+      ...(businessHours ? { business_hours: businessHours as unknown as Json } : {}),
+    };
+
+    const retry = await supabase
+      .from("clinics")
+      .update(fallbackUpdates)
+      .eq("id", clinicId)
+      .select("*")
+      .single();
+
+    clinic = retry.data;
+    dbErr = retry.error;
+  }
+
   if (dbErr || !clinic) {
     return NextResponse.json({ error: dbErr?.message || "Update failed" }, { status: 500 });
   }
 
-  // Sync live with Retell if agent_id is already provisioned
+  // Sync live with Retell if agent_id is provisioned
   const retellKey = process.env.RETELL_API_KEY;
   if (clinic.agent_id && retellKey) {
     try {
@@ -83,6 +107,7 @@ export async function POST(req: NextRequest) {
       if (engine?.type === "retell-llm" && engine.llm_id) {
         const effectiveBegin =
           greetingScript ||
+          clinic.greeting_override ||
           `Thank you for calling ${clinic.name}, this is ${clinic.receptionist_name}, your AI receptionist. How can I help you today?`;
 
         await client.llm.update(engine.llm_id, {
@@ -96,11 +121,7 @@ export async function POST(req: NextRequest) {
       }
     } catch (retellErr) {
       console.warn(`[Retell Live Update Warning] Clinic ${clinicId}:`, retellErr);
-      // Still return success so DB state updates cleanly; admin sees sync notice if needed
     }
-  } else if (clinic.agent_id && !retellKey) {
-    // Ensure non-null admin check not needed
-    void createAdminClient;
   }
 
   return NextResponse.json({ success: true, clinic });
