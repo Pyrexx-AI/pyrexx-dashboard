@@ -11,15 +11,21 @@ interface SignedDoc {
 }
 
 interface OnboardingStartBody {
+  resumableClinicId?: string | null;
   clinicName: string;
   website: string | null;
   phoneNumber: string;
+  escalationPhoneNumber?: string | null;
   contactEmail: string;
   crmProvider: CrmProvider;
   crmOtherName: string | null;
   receptionistName: string;
   planTier: PlanTier;
   signedDocuments: SignedDoc[];
+}
+
+function normalizeLast10(phone: string | null | undefined): string {
+  return (phone || "").replace(/\D/g, "").slice(-10);
 }
 
 export async function POST(req: NextRequest) {
@@ -31,14 +37,28 @@ export async function POST(req: NextRequest) {
   }
 
   const {
-    clinicName, website, phoneNumber, contactEmail,
-    crmProvider, crmOtherName, receptionistName, planTier, signedDocuments,
+    resumableClinicId,
+    clinicName,
+    website,
+    phoneNumber,
+    escalationPhoneNumber,
+    contactEmail,
+    crmProvider,
+    crmOtherName,
+    receptionistName,
+    planTier,
+    signedDocuments,
   } = body;
 
   if (
-    !clinicName?.trim() || !phoneNumber?.trim() || !contactEmail?.trim() ||
-    !receptionistName?.trim() || !crmProvider || !planTier ||
-    !Array.isArray(signedDocuments) || signedDocuments.length === 0
+    !clinicName?.trim() ||
+    !phoneNumber?.trim() ||
+    !contactEmail?.trim() ||
+    !receptionistName?.trim() ||
+    !crmProvider ||
+    !planTier ||
+    !Array.isArray(signedDocuments) ||
+    signedDocuments.length === 0
   ) {
     return NextResponse.json({ error: "Missing or invalid required fields" }, { status: 400 });
   }
@@ -47,44 +67,125 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "That plan isn't available yet" }, { status: 400 });
   }
 
-  const supabase = createAdminClient();
-  const plan = getPlan(planTier); // Fetch plan details to get the price
+  const cleanEmail = contactEmail.trim().toLowerCase();
+  const mainDigits = normalizeLast10(phoneNumber);
+  const escDigits = normalizeLast10(escalationPhoneNumber);
 
-  const { data: clinic, error: clinicError } = await supabase
-    .from("clinics")
-    .insert({
-      name: clinicName.trim(),
-      website: website?.trim() || null,
-      phone_number: phoneNumber.trim(),
-      contact_email: contactEmail.trim().toLowerCase(),
-      crm_provider: crmProvider,
-      crm_other_name: crmProvider === "other" ? crmOtherName?.trim() || null : null,
-      receptionist_name: receptionistName.trim(),
-      plan_tier: planTier,
-      plan_price_cents: plan?.priceCents || 0, // Prevent NOT NULL Postgres errors
-      status: "onboarding",
-    })
-    .select("id")
-    .single();
-
-  if (clinicError || !clinic) {
-    console.error("Failed to create clinic in DB:", clinicError);
-
-    // Postgres Code 23505 = Unique Violation (e.g., duplicate email during testing)
-    if (clinicError?.code === "23505") {
-      return NextResponse.json({ 
-        error: "An account or clinic with this email already exists." 
-      }, { status: 409 });
-    }
-
-    return NextResponse.json({ 
-      error: "Could not create clinic record. Please try again." 
-    }, { status: 500 });
+  if (escalationPhoneNumber?.trim() && escDigits && escDigits === mainDigits) {
+    return NextResponse.json(
+      { error: "Escalation number must be different from your clinic's main phone number to prevent call-forwarding loops." },
+      { status: 400 }
+    );
   }
 
-  // Record each signed document. 
+  const supabase = createAdminClient();
+  const plan = getPlan(planTier);
+
+  const clinicPayload = {
+    name: clinicName.trim(),
+    website: website?.trim() || null,
+    phone_number: phoneNumber.trim(),
+    escalation_phone_number: escalationPhoneNumber?.trim() || null,
+    contact_email: cleanEmail,
+    crm_provider: crmProvider,
+    crm_other_name: crmProvider === "other" ? crmOtherName?.trim() || null : null,
+    receptionist_name: receptionistName.trim(),
+    plan_tier: planTier,
+    plan_price_cents: plan?.priceCents || 0,
+    status: "onboarding" as const,
+  };
+
+  let clinicId: string | null = null;
+
+  if (resumableClinicId) {
+    const { data: existingClinic } = await supabase
+      .from("clinics")
+      .select("id, contact_email, status")
+      .eq("id", resumableClinicId)
+      .maybeSingle();
+
+    const { count: profileCount } = await supabase
+      .from("profiles")
+      .select("*", { count: "exact", head: true })
+      .eq("clinic_id", resumableClinicId);
+
+    if (
+      existingClinic &&
+      existingClinic.status === "onboarding" &&
+      existingClinic.contact_email === cleanEmail &&
+      (!profileCount || profileCount === 0)
+    ) {
+      let { data: updated, error: updateErr } = await supabase
+        .from("clinics")
+        .update({ ...clinicPayload, updated_at: new Date().toISOString() })
+        .eq("id", existingClinic.id)
+        .select("id")
+        .single();
+
+      if (updateErr?.code === "22P02") {
+        console.warn(`[Onboarding] Enum fallback for crm_provider="${crmProvider}" — run SQL migration 0002.`);
+        const retry = await supabase
+          .from("clinics")
+          .update({
+            ...clinicPayload,
+            crm_provider: "other",
+            crm_other_name: crmOtherName?.trim() || crmProvider,
+            updated_at: new Date().toISOString(),
+          })
+          .eq("id", existingClinic.id)
+          .select("id")
+          .single();
+        updated = retry.data;
+        updateErr = retry.error;
+      }
+
+      if (!updateErr && updated) {
+        clinicId = updated.id;
+      }
+    }
+  }
+
+  if (!clinicId) {
+    let { data: clinic, error: clinicError } = await supabase
+      .from("clinics")
+      .insert(clinicPayload)
+      .select("id")
+      .single();
+
+    // Defensive fallback if Postgres crm_provider enum hasn't been migrated yet
+    if (clinicError?.code === "22P02") {
+      console.warn(`[Onboarding] Enum fallback for crm_provider="${crmProvider}" — run SQL migration 0002.`);
+      const retry = await supabase
+        .from("clinics")
+        .insert({
+          ...clinicPayload,
+          crm_provider: "other",
+          crm_other_name: crmOtherName?.trim() || crmProvider,
+        })
+        .select("id")
+        .single();
+      clinic = retry.data;
+      clinicError = retry.error;
+    }
+
+    if (clinicError || !clinic) {
+      console.error("Failed to create clinic in DB:", clinicError);
+      if (clinicError?.code === "23505") {
+        return NextResponse.json(
+          { error: "An account or clinic with this email already exists." },
+          { status: 409 }
+        );
+      }
+      return NextResponse.json(
+        { error: "Could not create clinic record. Please try again." },
+        { status: 500 }
+      );
+    }
+    clinicId = clinic.id;
+  }
+
   const agreementRows = signedDocuments.map((doc) => ({
-    clinic_id: clinic.id,
+    clinic_id: clinicId!,
     document_type: doc.documentType,
     document_version: doc.documentVersion,
     signer_name: doc.signerName.trim(),
@@ -97,8 +198,8 @@ export async function POST(req: NextRequest) {
     .insert(agreementRows);
 
   if (agreementsError) {
-    console.error(`Failed to record signed_agreements for clinic ${clinic.id}:`, agreementsError);
+    console.error(`Failed to record signed_agreements for clinic ${clinicId}:`, agreementsError);
   }
 
-  return NextResponse.json({ success: true, clinicId: clinic.id });
+  return NextResponse.json({ success: true, clinicId });
 }

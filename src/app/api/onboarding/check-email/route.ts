@@ -24,18 +24,8 @@ export async function POST(req: NextRequest) {
   const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
 
   try {
-    // 1. Check existing clinics table for contact_email collision
-    const { data: clinic } = await supabase
-      .from("clinics")
-      .select("id")
-      .eq("contact_email", email)
-      .maybeSingle();
-
-    if (clinic) {
-      return NextResponse.json({ exists: true });
-    }
-
-    // 2. Query Supabase Auth GoTrue admin endpoint to detect registered users
+    // 1. Check Auth users first — if a login already exists, send them to /login
+    let authUserExists = false;
     if (supabaseUrlRaw && serviceRoleKey) {
       const supabaseUrl = supabaseUrlRaw.replace(/\/$/, "");
       const authRes = await fetch(
@@ -52,20 +42,52 @@ export async function POST(req: NextRequest) {
       if (authRes.ok) {
         const authData = await authRes.json();
         const users = authData?.users || (Array.isArray(authData) ? authData : []);
-        const exactMatch = users.some(
-          (u: any) => typeof u.email === "string" && u.email.toLowerCase() === email
+        authUserExists = users.some(
+          (u: { email?: string }) => typeof u.email === "string" && u.email.toLowerCase() === email
         );
-
-        if (exactMatch) {
-          return NextResponse.json({ exists: true });
-        }
       }
+    }
+
+    if (authUserExists) {
+      return NextResponse.json({ exists: true });
+    }
+
+    // 2. Check clinics table: if clinic is still in 'onboarding' with 0 profiles, allow seamless resume!
+    const { data: clinic } = await supabase
+      .from("clinics")
+      .select("id, name, website, phone_number, escalation_phone_number, crm_provider, crm_other_name, receptionist_name, plan_tier, status")
+      .eq("contact_email", email)
+      .maybeSingle();
+
+    if (clinic) {
+      const { count: profileCount } = await supabase
+        .from("profiles")
+        .select("*", { count: "exact", head: true })
+        .eq("clinic_id", clinic.id);
+
+      if ((profileCount && profileCount > 0) || clinic.status !== "onboarding") {
+        return NextResponse.json({ exists: true });
+      }
+
+      return NextResponse.json({
+        exists: false,
+        resumableClinicId: clinic.id,
+        clinicSnapshot: {
+          clinicName: clinic.name,
+          website: clinic.website || "",
+          phoneNumber: clinic.phone_number,
+          escalationPhoneNumber: clinic.escalation_phone_number || "",
+          crmProvider: clinic.crm_provider,
+          crmOtherName: clinic.crm_other_name || "",
+          receptionistName: clinic.receptionist_name,
+          planTier: clinic.plan_tier,
+        },
+      });
     }
 
     return NextResponse.json({ exists: false });
   } catch (err) {
     console.error("Email pre-check error:", err);
-    // On unexpected server error, do not trap the user; fail open
     return NextResponse.json({ exists: false });
   }
 }

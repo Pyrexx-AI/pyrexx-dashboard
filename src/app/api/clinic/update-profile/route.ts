@@ -1,30 +1,11 @@
-/**
- * POST /api/clinic/update-profile
- * ───────────────────────────────────────────────────────────────
- * Lets a clinic's own owner/staff (or an admin) update their
- * clinic's basic profile fields. Backs two previously-dead buttons
- * in ProfilePanel.tsx: "Edit" on Clinic Profile (name/phone/website)
- * and "Edit" on AI Receptionist (receptionist_name — the only field
- * in that section that's actually a real column; voice/hours/greeting
- * shown there are display-only derived text, not stored anywhere).
- *
- * Only name/phone_number/website/receptionist_name are updatable
- * here — deliberately excludes plan_tier, subscription_status,
- * agent_id, and everything else an admin manages from
- * /admin/clients/[id]. Uses the regular RLS-scoped client (not the
- * service-role client) so the database's own
- * "clinics_update_own_or_admin" policy (see
- * supabase/migrations/0001_init_schema.sql) is the actual
- * enforcement point, not just this route's application-level check.
- *
- * Accepts a partial update — pass only the fields you're changing.
- */
 import { NextRequest, NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
 
 export async function POST(req: NextRequest) {
   const supabase = await createClient();
-  const { data: { user } } = await supabase.auth.getUser();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
 
   if (!user) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
@@ -49,11 +30,34 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "Forbidden: You cannot edit another clinic's profile." }, { status: 403 });
   }
 
-  const updates: { name?: string; phone_number?: string; website?: string | null; receptionist_name?: string } = {};
+  const updates: {
+    name?: string;
+    phone_number?: string;
+    website?: string | null;
+    receptionist_name?: string;
+    notification_preferences?: {
+      dailyDigest: boolean;
+      missedCallSms: boolean;
+      newBookingPush: boolean;
+      weeklyReport: boolean;
+    };
+  } = {};
+
   if (typeof body?.name === "string" && body.name.trim()) updates.name = body.name.trim();
   if (typeof body?.phoneNumber === "string" && body.phoneNumber.trim()) updates.phone_number = body.phoneNumber.trim();
   if (typeof body?.website === "string") updates.website = body.website.trim() || null;
-  if (typeof body?.receptionistName === "string" && body.receptionistName.trim()) updates.receptionist_name = body.receptionistName.trim();
+  if (typeof body?.receptionistName === "string" && body.receptionistName.trim()) {
+    updates.receptionist_name = body.receptionistName.trim();
+  }
+  if (body?.notificationPreferences && typeof body.notificationPreferences === "object") {
+    const np = body.notificationPreferences as Record<string, unknown>;
+    updates.notification_preferences = {
+      dailyDigest: Boolean(np.dailyDigest),
+      missedCallSms: Boolean(np.missedCallSms),
+      newBookingPush: Boolean(np.newBookingPush),
+      weeklyReport: Boolean(np.weeklyReport),
+    };
+  }
 
   if (Object.keys(updates).length === 0) {
     return NextResponse.json({ error: "No valid fields to update." }, { status: 400 });

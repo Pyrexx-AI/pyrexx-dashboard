@@ -2,7 +2,7 @@ import { NextResponse, type NextRequest } from "next/server";
 import { updateSession } from "@/lib/supabase/middleware";
 import { verifyAdminStatus } from "@/lib/auth/admin";
 
-const PUBLIC_PATHS = ["/login", "/signup", "/auth", "/api/onboarding"];
+const PUBLIC_PATHS = ["/login", "/signup", "/auth", "/api/onboarding", "/api/support"];
 
 function isPublicPath(pathname: string): boolean {
   return PUBLIC_PATHS.some((p) => pathname === p || pathname.startsWith(`${p}/`));
@@ -12,7 +12,6 @@ export async function proxy(request: NextRequest) {
   const { response, user } = await updateSession(request);
   const { pathname, searchParams } = request.nextUrl;
 
-  // Webhooks authenticate via HMAC signatures — skip session checks
   if (pathname.startsWith("/api/webhooks/")) {
     return response;
   }
@@ -21,7 +20,6 @@ export async function proxy(request: NextRequest) {
     const isAdmin = await verifyAdminStatus(user);
     const isInspectingClinic = searchParams.has("previewClinicId");
 
-    // Redirect authenticated users away from public auth pages
     if (isPublicPath(pathname)) {
       const url = request.nextUrl.clone();
       url.pathname = isAdmin ? "/admin" : "/";
@@ -31,8 +29,6 @@ export async function proxy(request: NextRequest) {
       return redirectRes;
     }
 
-    // STRICT ADMIN ROUTING:
-    // Admin on root `/` without an active preview parameter is routed to `/admin`
     if (pathname === "/" && isAdmin && !isInspectingClinic) {
       const url = request.nextUrl.clone();
       url.pathname = "/admin";
@@ -41,7 +37,6 @@ export async function proxy(request: NextRequest) {
       return redirectRes;
     }
 
-    // Gate `/admin` routes against non-admin clinic users
     if (pathname.startsWith("/admin") && !isAdmin) {
       const url = request.nextUrl.clone();
       url.pathname = "/";
@@ -52,12 +47,10 @@ export async function proxy(request: NextRequest) {
 
     return response;
   } else {
-    // Unauthenticated user routing
     if (isPublicPath(pathname)) {
       return response;
     }
 
-    // For API routes, return structured 401 JSON instead of redirecting to login page
     if (pathname.startsWith("/api/")) {
       return NextResponse.json({ error: "Unauthorized: Authentication required." }, { status: 401 });
     }

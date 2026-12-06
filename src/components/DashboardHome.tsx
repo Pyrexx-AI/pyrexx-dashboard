@@ -15,6 +15,8 @@ import ListModal from "./ListModal";
 import LogoMark from "./LogoMark";
 import AnalyticsPanel from "./AnalyticsPanel";
 import ProfilePanel from "./ProfilePanel";
+import CompletePaymentModal from "./CompletePaymentModal";
+import SupportModal from "./SupportModal";
 import { createClient } from "@/lib/supabase/client";
 import ThemeToggle from "./ui/ThemeToggle";
 import type { DashboardMetrics, OutcomeCounts, ServiceBreakdownEntry } from "@/lib/dashboard/metrics";
@@ -267,7 +269,7 @@ function DashboardPanel({
         <Inbox size={28} style={{ color: "var(--text-placeholder)" }} aria-hidden="true" />
         <p className="text-sm font-semibold" style={{ color: "var(--text-primary)" }}>No clinic linked to this account yet</p>
         <p className="text-xs max-w-sm" style={{ color: "var(--text-muted)" }}>
-          Once your account is linked to a clinic, your call activity and analytics will appear here. Check the Profile tab, or contact Pyrexx support.
+          Once your account is linked to a clinic, your call activity and analytics will appear here. Check the Profile tab, or contact Pyrexx AI support.
         </p>
       </div>
     );
@@ -363,9 +365,12 @@ export default function DashboardHome({
 
   const [metrics, setMetrics] = useState<DashboardMetrics>(EMPTY_METRICS);
   const [loadingMetrics, setLoadingMetrics] = useState(true);
-  const [openingBilling, setOpeningBilling] = useState(false);
+
+  const [paymentModalOpen, setPaymentModalOpen] = useState(false);
+  const [supportOpen, setSupportOpen] = useState(false);
 
   const tabPanelId = useId();
+  const isUnsubscribed = Boolean(initialClinicId && !isAdmin && subscriptionStatus !== "active");
 
   const fetchSummary = useCallback(async (clinicId: string) => {
     setLoadingSummary(true);
@@ -406,6 +411,19 @@ export default function DashboardHome({
   useEffect(() => {
     setMounted(true);
 
+    // Show conversion-focused "Complete Payment Now" modal once per session for unpaid clinic logins
+    if (isUnsubscribed && initialClinicId) {
+      try {
+        const key = `pyrexx_pay_prompt_${initialClinicId}`;
+        if (!sessionStorage.getItem(key)) {
+          sessionStorage.setItem(key, "shown");
+          setPaymentModalOpen(true);
+        }
+      } catch {
+        setPaymentModalOpen(true);
+      }
+    }
+
     if (!initialClinicId) {
       setLoadingSummary(false);
       setLoadingMetrics(false);
@@ -436,7 +454,7 @@ export default function DashboardHome({
     return () => {
       supabase.removeChannel(channel);
     };
-  }, [initialClinicId, fetchSummary, fetchMetrics]);
+  }, [initialClinicId, isUnsubscribed, fetchSummary, fetchMetrics]);
 
   const handleTabChange = (tabId: string) => {
     setActiveTab(tabId);
@@ -445,26 +463,8 @@ export default function DashboardHome({
     router.replace(`${pathname}?${params.toString()}`, { scroll: false });
   };
 
-  async function handleActivateSubscription() {
-    if (!initialClinicId) return;
-    setOpeningBilling(true);
-    try {
-      const res = await fetch("/api/billing/checkout", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ clinicId: initialClinicId }),
-      });
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error || "Could not generate payment link");
-      window.location.href = json.checkoutUrl;
-    } catch (err) {
-      alert(err instanceof Error ? err.message : "Failed to initialize payment.");
-      setOpeningBilling(false);
-    }
-  }
-
   const isDark = mounted && resolvedTheme === "dark";
-  const isUnsubscribed = initialClinicId && !isAdmin && subscriptionStatus !== "active";
+  const minutesUsed = Math.round((metrics.avgHandleTimeSeconds * metrics.totalCalls) / 60);
 
   return (
     <div className="min-h-screen font-sans dashboard-bg flex flex-col">
@@ -531,6 +531,14 @@ export default function DashboardHome({
         </div>
 
         <div className="flex items-center gap-3 ml-auto">
+          <button
+            type="button"
+            onClick={() => setSupportOpen(true)}
+            className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-[11px] font-semibold cursor-pointer transition-colors"
+            style={{ background: "var(--bg-card)", border: "1px solid var(--border-subtle)", color: "var(--text-secondary)" }}
+          >
+            Support
+          </button>
           <ThemeToggle />
         </div>
       </motion.header>
@@ -557,19 +565,18 @@ export default function DashboardHome({
               <div>
                 <p className="text-sm font-bold">Subscription Inactive — AI Receptionist Paused</p>
                 <p className="text-xs opacity-90 mt-0.5 leading-relaxed">
-                  Your account is ready, but your plan is not yet active. Set up billing now to deploy your receptionist and answer patient calls.
+                  Your account is ready, but your plan is not yet active. Complete payment now to begin your 14-business-day AI Receptionist build.
                 </p>
               </div>
             </div>
             <button
               type="button"
-              onClick={handleActivateSubscription}
-              disabled={openingBilling}
-              className="flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold transition-all cursor-pointer flex-shrink-0 shadow-sm disabled:opacity-60"
+              onClick={() => setPaymentModalOpen(true)}
+              className="flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold transition-all cursor-pointer flex-shrink-0 shadow-sm"
               style={{ background: "var(--warning-text)", color: "#fff" }}
             >
-              {openingBilling ? <Loader2 size={13} className="animate-spin" /> : <CreditCard size={13} />}
-              {openingBilling ? "Opening checkout…" : "Activate Subscription"}
+              <CreditCard size={13} />
+              Complete Payment Now
             </button>
           </motion.div>
         )}
@@ -595,6 +602,7 @@ export default function DashboardHome({
                 isAdmin={isAdmin}
                 isInspectionMode={isInspectionMode}
                 userEmail={userEmail}
+                minutesUsed={minutesUsed}
               />
             )}
           </motion.div>
@@ -632,6 +640,26 @@ export default function DashboardHome({
       </motion.nav>
 
       <MeetingModal isOpen={!!selectedMeeting} onClose={() => setSelected(null)} meeting={selectedMeeting} />
+
+      {initialClinicId && (
+        <CompletePaymentModal
+          open={paymentModalOpen}
+          onClose={() => setPaymentModalOpen(false)}
+          clinicId={initialClinicId}
+          clinicName={clinicName}
+          onPaymentCompleted={() => router.refresh()}
+        />
+      )}
+
+      <SupportModal
+        open={supportOpen}
+        onClose={() => setSupportOpen(false)}
+        sourceApp="app.pyrexxai.com/dashboard"
+        clinicId={initialClinicId || null}
+        defaultEmail={userEmail || ""}
+        defaultName={clinicName || ""}
+        diagnostics={{ activeTab, subscriptionStatus }}
+      />
     </div>
   );
 }

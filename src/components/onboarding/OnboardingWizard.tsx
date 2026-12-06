@@ -4,10 +4,11 @@ import { useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { motion, AnimatePresence, type Variants } from "framer-motion";
 import {
-  Building2, Globe, Phone, Mail, Database,
+  Building2, Globe, Phone, PhoneForwarded, Mail, Database,
   Bot, ArrowRight, ArrowLeft, AlertCircle, Loader2,
 } from "lucide-react";
 import LogoMark from "@/components/LogoMark";
+import SupportModal from "@/components/SupportModal";
 import PlanSelector from "./PlanSelector";
 import DocumentSigner from "./DocumentSigner";
 import EmbeddedCheckout from "./EmbeddedCheckout";
@@ -45,6 +46,7 @@ interface FormState {
   clinicName: string;
   website: string;
   phoneNumber: string;
+  escalationPhoneNumber: string;
   contactEmail: string;
   crmProvider: CrmProvider | "";
   crmOtherName: string;
@@ -98,18 +100,19 @@ export default function OnboardingWizard() {
 
   const [step, setStep] = useState<Step>(0);
   const [error, setError] = useState<string | null>(null);
+  const [supportOpen, setSupportOpen] = useState(false);
 
   const [checkingEmail, setCheckingEmail] = useState(false);
   const [creatingClinic, setCreatingClinic] = useState(false);
   const [loadingCheckout, setLoadingCheckout] = useState(false);
 
   const [paymentPending, setPaymentPending] = useState(false);
-
+  const [resumableClinicId, setResumableClinicId] = useState<string | null>(null);
   const [clinicId, setClinicId] = useState<string | null>(null);
   const [checkoutUrl, setCheckoutUrl] = useState<string | null>(null);
 
   const [form, setForm] = useState<FormState>({
-    clinicName: "", website: "", phoneNumber: "", contactEmail: "",
+    clinicName: "", website: "", phoneNumber: "", escalationPhoneNumber: "", contactEmail: "",
     crmProvider: "", crmOtherName: "", planTier: initialPlan, receptionistName: "", signerName: "",
   });
   const [docsSigned, setDocsSigned] = useState(false);
@@ -147,6 +150,13 @@ export default function OnboardingWizard() {
         return;
       }
 
+      const mainDigits = form.phoneNumber.replace(/\D/g, "").slice(-10);
+      const escDigits = form.escalationPhoneNumber.replace(/\D/g, "").slice(-10);
+      if (form.escalationPhoneNumber.trim() && escDigits && escDigits === mainDigits) {
+        setError("Staff escalation number must be different from your clinic's main phone line.");
+        return;
+      }
+
       setCheckingEmail(true);
       try {
         const res = await fetch("/api/onboarding/check-email", {
@@ -160,6 +170,10 @@ export default function OnboardingWizard() {
         if (json.exists) {
           router.push(`/login?email=${encodeURIComponent(form.contactEmail.trim().toLowerCase())}&reason=exists`);
           return;
+        }
+
+        if (json.resumableClinicId) {
+          setResumableClinicId(json.resumableClinicId);
         }
       } catch (err) {
         console.warn("Email pre-check network error, continuing:", err);
@@ -177,9 +191,11 @@ export default function OnboardingWizard() {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
+            resumableClinicId,
             clinicName: form.clinicName,
             website: form.website || null,
             phoneNumber: form.phoneNumber,
+            escalationPhoneNumber: form.escalationPhoneNumber || null,
             contactEmail: form.contactEmail,
             crmProvider: form.crmProvider,
             crmOtherName: form.crmProvider === "other" ? form.crmOtherName : null,
@@ -205,6 +221,7 @@ export default function OnboardingWizard() {
         }
 
         setClinicId(json.clinicId);
+        setResumableClinicId(json.clinicId);
         setCreatingClinic(false);
         setStep(6);
 
@@ -299,9 +316,13 @@ export default function OnboardingWizard() {
                     <h2 className="text-base font-bold" style={{ color: "var(--text-primary)" }}>How do we reach you?</h2>
                     <p className="text-xs mt-0.5" style={{ color: "var(--text-muted)" }}>We&apos;ll verify your email immediately to streamline sign-in.</p>
                   </div>
-                  <Field label="Clinic Phone Number" icon={Phone} hint="The number your AI Receptionist will be connected to.">
+                  <Field label="Clinic Main Phone Number" icon={Phone} hint="The number your AI Receptionist will answer via call forwarding.">
                     <input className={inputClass} style={inputStyle} value={form.phoneNumber}
                       onChange={(e) => update("phoneNumber", e.target.value)} placeholder="+1 (305) 555-0182" type="tel" required />
+                  </Field>
+                  <Field label="Staff Transfer / Escalation Number (Optional)" icon={PhoneForwarded} hint="Back-line or on-call cell for urgent transfers (must differ from your main line).">
+                    <input className={inputClass} style={inputStyle} value={form.escalationPhoneNumber}
+                      onChange={(e) => update("escalationPhoneNumber", e.target.value)} placeholder="+1 (305) 555-0199" type="tel" />
                   </Field>
                   <Field label="Contact Email" icon={Mail} hint="Where we'll send setup updates and your dashboard invite.">
                     <input className={inputClass} style={inputStyle} value={form.contactEmail}
@@ -459,6 +480,19 @@ export default function OnboardingWizard() {
               </button>
             </div>
           )}
+
+          {/* Persistent Support Escalation Footer Line */}
+          <div className="mt-5 pt-3 border-t text-center text-[11px]" style={{ borderColor: "var(--border-subtle)", color: "var(--text-muted)" }}>
+            Stuck or having an issue with onboarding?{" "}
+            <button
+              type="button"
+              onClick={() => setSupportOpen(true)}
+              className="font-semibold underline cursor-pointer"
+              style={{ color: "var(--teal-text)" }}
+            >
+              Contact Support
+            </button>
+          </div>
         </div>
 
         <p className="text-center text-xs" style={{ color: "var(--text-muted)" }}>
@@ -466,6 +500,21 @@ export default function OnboardingWizard() {
           <a href="/login" className="font-semibold" style={{ color: "var(--teal-text)" }}>Sign in</a>
         </p>
       </div>
+
+      <SupportModal
+        open={supportOpen}
+        onClose={() => setSupportOpen(false)}
+        sourceApp="app.pyrexxai.com/signup"
+        clinicId={clinicId || resumableClinicId}
+        defaultEmail={form.contactEmail}
+        defaultName={form.signerName || form.clinicName}
+        diagnostics={{
+          wizardStep: STEPS[step],
+          clinicName: form.clinicName || null,
+          crmProvider: form.crmProvider || null,
+          planTier: form.planTier || null,
+        }}
+      />
     </div>
   );
 }

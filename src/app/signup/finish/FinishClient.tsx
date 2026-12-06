@@ -1,13 +1,16 @@
 "use client";
 
+import { useState } from "react";
 import { useSearchParams } from "next/navigation";
 import { AlertCircle } from "lucide-react";
 import LogoMark from "@/components/LogoMark";
+import SupportModal from "@/components/SupportModal";
 import AccountStep from "@/components/onboarding/AccountStep";
 
 export default function FinishClient() {
   const params = useSearchParams();
   const clinicId = params.get("clinicId");
+  const [supportOpen, setSupportOpen] = useState(false);
 
   return (
     <div className="min-h-screen flex items-center justify-center px-4 py-8" style={{ background: "var(--bg-base)" }}>
@@ -34,8 +37,28 @@ export default function FinishClient() {
               </span>
             </div>
           )}
+
+          <div className="mt-5 pt-3 border-t text-center text-[11px]" style={{ borderColor: "var(--border-subtle)", color: "var(--text-muted)" }}>
+            Issue with onboarding?{" "}
+            <button
+              type="button"
+              onClick={() => setSupportOpen(true)}
+              className="font-semibold underline cursor-pointer"
+              style={{ color: "var(--teal-text)" }}
+            >
+              Contact Support
+            </button>
+          </div>
         </div>
       </div>
+
+      <SupportModal
+        open={supportOpen}
+        onClose={() => setSupportOpen(false)}
+        sourceApp="app.pyrexxai.com/signup/finish"
+        clinicId={clinicId}
+        diagnostics={{ wizardStep: "AccountFinish" }}
+      />
     </div>
   );
 }

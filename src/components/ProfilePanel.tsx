@@ -11,6 +11,7 @@ import {
   AlertCircle, Mail, X
 } from "lucide-react";
 import Switch from "./ui/Switch";
+import SupportModal from "./SupportModal";
 import { createClient } from "@/lib/supabase/client";
 import { getPlan } from "@/lib/plans";
 import type { Database as DB } from "@/types/database";
@@ -25,6 +26,20 @@ interface IntegrationItem {
   icon: React.ElementType;
   comingSoon?: boolean;
 }
+
+interface NotificationPrefs {
+  dailyDigest: boolean;
+  missedCallSms: boolean;
+  newBookingPush: boolean;
+  weeklyReport: boolean;
+}
+
+const DEFAULT_PREFS: NotificationPrefs = {
+  dailyDigest: true,
+  missedCallSms: true,
+  newBookingPush: true,
+  weeklyReport: false,
+};
 
 const containerV: Variants = {
   hidden: { opacity: 0 },
@@ -140,20 +155,18 @@ export interface ProfilePanelProps {
   isAdmin?: boolean;
   isInspectionMode?: boolean;
   userEmail?: string;
+  minutesUsed?: number;
 }
 
 export default function ProfilePanel({
   clinicId,
   isAdmin = false,
   userEmail,
+  minutesUsed = 0,
 }: ProfilePanelProps) {
   const router = useRouter();
-  const [prefs, setPrefs] = useState({
-    dailyDigest: true,
-    missedCallSms: true,
-    newBookingPush: true,
-    weeklyReport: false,
-  });
+  const [prefs, setPrefs] = useState<NotificationPrefs>(DEFAULT_PREFS);
+  const [supportOpen, setSupportOpen] = useState(false);
 
   const [isPending, startTransition] = useTransition();
   const [billingError, setBillingError] = useState<string | null>(null);
@@ -199,7 +212,13 @@ export default function ProfilePanel({
         user ? supabase.from("profiles").select("role").eq("id", user.id).single() : Promise.resolve({ data: null }),
       ]);
 
-      if (clinicRes.data) setClinic(clinicRes.data);
+      if (clinicRes.data) {
+        setClinic(clinicRes.data);
+        const saved = clinicRes.data.notification_preferences as Partial<NotificationPrefs> | null;
+        if (saved && typeof saved === "object") {
+          setPrefs({ ...DEFAULT_PREFS, ...saved });
+        }
+      }
       if (teamRes.data) setTeam(teamRes.data);
       if (viewerRes.data) setViewerRole(viewerRes.data.role);
 
@@ -209,8 +228,23 @@ export default function ProfilePanel({
     fetchData(clinicId);
   }, [clinicId]);
 
-  const togglePref = (key: keyof typeof prefs) =>
-    setPrefs((p) => ({ ...p, [key]: !p[key] }));
+  async function togglePref(key: keyof NotificationPrefs) {
+    if (!clinicId) return;
+    const prev = prefs;
+    const next = { ...prefs, [key]: !prefs[key] };
+    setPrefs(next);
+
+    try {
+      const res = await fetch("/api/clinic/update-profile", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ clinicId, notificationPreferences: next }),
+      });
+      if (!res.ok) setPrefs(prev);
+    } catch {
+      setPrefs(prev);
+    }
+  }
 
   function handleManageBilling() {
     if (!clinicId) {
@@ -427,13 +461,14 @@ export default function ProfilePanel({
           </p>
         </div>
         <div className="flex flex-col sm:flex-row gap-3 mt-2">
-          <a
-            href="mailto:support@pyrexxai.com"
-            className="flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl text-sm font-semibold transition-all"
+          <button
+            type="button"
+            onClick={() => setSupportOpen(true)}
+            className="flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl text-sm font-semibold transition-all cursor-pointer"
             style={{ background: "var(--teal)", color: "#fff" }}
           >
             <Mail size={15} /> Contact Support
-          </a>
+          </button>
           <button
             type="button"
             onClick={handleSignOut}
@@ -443,6 +478,13 @@ export default function ProfilePanel({
             Sign Out
           </button>
         </div>
+        <SupportModal
+          open={supportOpen}
+          onClose={() => setSupportOpen(false)}
+          sourceApp="app.pyrexxai.com/profile-unlinked"
+          defaultEmail={userEmail || ""}
+          diagnostics={{ state: "unlinked_account" }}
+        />
       </div>
     );
   }
@@ -493,12 +535,12 @@ export default function ProfilePanel({
       ? `$${(clinic.plan_price_cents / 100).toLocaleString()}/month`
       : currentPlanDefinition?.priceLabel || "TBD",
     renewal: clinic?.setup_fee_paid ? "Setup Complete · Free DB Reactivation Included" : "$1,000 Initial Setup Pending",
-    minutesUsed: 0,
+    minutesUsed,
     minutesIncluded: 2500,
   };
 
   const isSubActive = clinic?.subscription_status === "active";
-  const usagePct = Math.round((plan.minutesUsed / plan.minutesIncluded) * 100);
+  const usagePct = Math.min(100, Math.round((plan.minutesUsed / plan.minutesIncluded) * 100));
   const crmLabel = clinic?.crm_provider
     ? CRM_PROVIDER_LABELS[clinic.crm_provider] || clinic.crm_provider.toUpperCase()
     : "None";
@@ -678,7 +720,7 @@ export default function ProfilePanel({
             </div>
             <div>
               <div className="flex justify-between text-[11px] mb-1" style={{ color: "var(--text-secondary)" }}>
-                <span>Call minutes used</span>
+                <span>Call minutes used (7D)</span>
                 <span className="font-semibold" style={{ color: "var(--text-primary)" }}>
                   {plan.minutesUsed.toLocaleString()} / {plan.minutesIncluded.toLocaleString()}
                 </span>
@@ -805,6 +847,18 @@ export default function ProfilePanel({
               <LogOut size={13} aria-hidden="true" /> Sign Out
             </button>
           </div>
+
+          <p className="text-center text-[11px] pt-1" style={{ color: "var(--text-muted)" }}>
+            Issue with onboarding or settings?{" "}
+            <button
+              type="button"
+              onClick={() => setSupportOpen(true)}
+              className="font-semibold underline cursor-pointer"
+              style={{ color: "var(--teal-text)" }}
+            >
+              Contact Support
+            </button>
+          </p>
         </div>
       </div>
 
@@ -910,6 +964,16 @@ export default function ProfilePanel({
           </form>
         )}
       </SimpleModal>
+
+      <SupportModal
+        open={supportOpen}
+        onClose={() => setSupportOpen(false)}
+        sourceApp="app.pyrexxai.com/profile"
+        clinicId={clinicId}
+        defaultEmail={userEmail || clinic?.contact_email || ""}
+        defaultName={clinic?.name || ""}
+        diagnostics={{ tab: "profile", subscriptionStatus: clinic?.subscription_status }}
+      />
     </motion.div>
   );
 }
