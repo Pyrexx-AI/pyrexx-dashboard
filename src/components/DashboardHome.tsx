@@ -372,38 +372,24 @@ export default function DashboardHome({
   const tabPanelId = useId();
   const isUnsubscribed = Boolean(initialClinicId && !isAdmin && subscriptionStatus !== "active");
 
-  const fetchSummary = useCallback(async (clinicId: string) => {
+  const fetchOverview = useCallback(async (clinicId: string) => {
     setLoadingSummary(true);
+    setLoadingMetrics(true);
     try {
-      const res = await fetch(`/api/dashboard/summary?clinicId=${encodeURIComponent(clinicId)}`);
+      const res = await fetch(`/api/dashboard/overview?clinicId=${encodeURIComponent(clinicId)}&range=7D`);
       if (res.ok) {
         const json = await res.json();
         setRecentCalls(json.recentCalls ?? []);
         setRecentlyBooked(json.recentlyBooked ?? []);
         setUpcomingBookings(json.upcomingBookings ?? []);
+        if (json.metrics) setMetrics(json.metrics);
       } else {
-        console.error("Failed to load dashboard summary:", await res.text());
+        console.error("Failed to load dashboard overview:", await res.text());
       }
     } catch (err) {
-      console.error("Failed to load dashboard summary:", err);
+      console.error("Failed to load dashboard overview:", err);
     } finally {
       setLoadingSummary(false);
-    }
-  }, []);
-
-  const fetchMetrics = useCallback(async (clinicId: string) => {
-    setLoadingMetrics(true);
-    try {
-      const res = await fetch(`/api/dashboard/metrics?clinicId=${encodeURIComponent(clinicId)}&range=7D`);
-      if (res.ok) {
-        const json = await res.json();
-        setMetrics(json);
-      } else {
-        console.error("Failed to load dashboard metrics:", await res.text());
-      }
-    } catch (err) {
-      console.error("Failed to load dashboard metrics:", err);
-    } finally {
       setLoadingMetrics(false);
     }
   }, []);
@@ -430,8 +416,7 @@ export default function DashboardHome({
       return;
     }
 
-    fetchSummary(initialClinicId);
-    fetchMetrics(initialClinicId);
+    fetchOverview(initialClinicId)
 
     const supabase = createClient();
     const channel = supabase
@@ -445,8 +430,7 @@ export default function DashboardHome({
           filter: `id=eq.${initialClinicId}`,
         },
         () => {
-          fetchSummary(initialClinicId);
-          fetchMetrics(initialClinicId);
+          fetchOverview(initialClinicId)
         }
       )
       .subscribe();
@@ -454,7 +438,7 @@ export default function DashboardHome({
     return () => {
       supabase.removeChannel(channel);
     };
-  }, [initialClinicId, isUnsubscribed, fetchSummary, fetchMetrics]);
+  }, [initialClinicId, isUnsubscribed, fetchOverview]);
 
   const handleTabChange = (tabId: string) => {
     setActiveTab(tabId);
